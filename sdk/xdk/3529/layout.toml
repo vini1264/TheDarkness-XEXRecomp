@@ -1,0 +1,101 @@
+# XDK 2.0.3529 data layout the host reads, emitted as XDK_<name> in image_symbols.h
+[layout]
+# the device: fetch constants (32 x 6 dwords), float constants (vertex 256 float4 then pixel 256), bools, loops
+Device_FetchConstants = 0x400
+Device_VsConstants = 0x700
+Device_BoolConstants = 0x2700
+Device_LoopConstants = 0x2720
+# SetClipPlane 821F7A48 keeps plane i, clip space, at +i * 16 before the register shadow
+Device_ClipPlanes = 0x27A0
+# the register shadow, a bank per 0x80 registers from 0x2000
+Device_Reg2000 = 0x2800
+Device_Reg2080 = 0x2840
+Device_Reg2100 = 0x284C
+Device_Reg2180 = 0x28A0
+Device_Reg2200 = 0x28B4
+Device_Reg2280 = 0x28E4
+Device_Reg2300 = 0x2938
+Device_Reg2380 = 0x29D0
+# fences: writeback block pointer ([0] last fence passed), next fence, flags (bit 1 fences written by the CPU)
+Device_Writeback = 0x2A10
+Device_Fence = 0x2A1C
+Device_GpuFlags = 0x2A39
+Device_GpuFlagCpuFences = 2
+# the kick in MakeSpace writes the next fence (821F4540 to 821F3EE8, outside tiling and recording)
+Device_KickFences = 1
+Device_VertexDeclaration = 0x2D10
+Device_IndexBuffer = 0x2F84
+Device_RenderTargets = 0x2F88
+Device_DepthStencil = 0x2F98
+Device_StreamStrides = 0x2FE0
+Device_PixelShader = 0x3080
+Device_VertexShader = 0x3084
+# the command ring: write pointer, segment end, limit, base, segment size, segment start
+Device_RingWrite = 0x28
+Device_RingSegmentEnd = 0x2C
+Device_RingLimit = 0x30
+Device_RingBase = 0x34AC
+Device_RingSegment = 0x34B4
+Device_RingSegmentStart = 0x34C4
+# vertical blank (interrupt handler 821F3620): callback, count, count at the swap wait's end, swap wait, swaps
+Device_Vblank = 0x3B10
+# predicated tiling (BeginTiling 82208230, EndTiling 82208728, SetPredication 822080A8): flags byte and its tiling
+# bit, tile count, tile rects (16 bytes each) and their top left aligned to 32 (8 bytes each); SetViewport 821F73F0
+# sizes to the extent (x then y) while the targets equal those saved at BeginTiling (the first target, then colour 0
+# to 3 and depth)
+Device_TilingFlags = 0x2A38
+Device_TilingOn = 0x20
+Device_TileCount = 0x30B8
+Device_TileRects = 0x30BC
+Device_TileRectsAligned = 0x31AC
+Device_TileRectsAlignedStride = 8
+Device_TilingTargets = 0x30A0
+Device_TilingExtent = 0x3264
+Texture_FetchConstant = 0x1C
+# shader objects: the block listing the float literals the library has the GPU load at the draw (821FDEC8), and the
+# CPU address their data offsets count from
+PixelShader_Literals = 0x28
+PixelShader_LiteralBase = 0x18
+VertexShader_Literals = 0x368
+VertexShader_LiteralBase = 0x20
+VertexDeclaration_Count = 0x18
+VertexDeclaration_Elements = 0x34
+# index buffer: format (bit 31 32 bit indices, endian at 29), CPU address
+IndexBuffer_Format = 0x0
+IndexBuffer_Address = 0x18
+IndexBuffer_Endian = 29
+Query_Type = 0x4
+# shader containers (0x102A11xx): the header field holding the info block's offset, then the info block
+Shader_Magic = 0x102A11
+Shader_Info = 0x18
+ShaderInfo_Code = 0x0
+ShaderInfo_CodeSize = 0x4
+ShaderInfo_ProgramControl = 0x8
+ShaderInfo_ContextMisc = 0xC
+ShaderInfo_Interpolators = 0x14
+PixelInfo_Inputs = 0x20
+VertexInfo_Skip = 0x18
+VertexInfo_ElementCount = 0x1C
+VertexInfo_OutputCount = 0x20
+VertexInfo_Elements = 0x24
+# XAudio source voice types past 1 (16 bit PCM): 8 bit PCM (Bink 82C74F60), XMA (DARE 8255F1A8)
+XAudio_SourcePcm8 = 2
+XAudio_SourceXma = 4
+
+# voices as guest objects: vtable slots read from the wrappers 823FCB58 to 823FD1F0, the source part at +0x4C
+XAudio_VoiceSourcePart = 0x4C
+XAudioVoiceSlot_AddRef = 0x4
+XAudioVoiceSlot_Release = 0x8
+XAudioVoiceSlot_SetEffectState = 0x18
+XAudioVoiceSlot_SetEffectParam = 0x20
+XAudioVoiceSlot_SetVoiceOutput = 0x24
+XAudioVoiceSlot_SetVoiceOutputVolume = 0x28
+XAudioVoiceSlot_GetVoiceState = 0x30
+XAudioVoiceSlot_Stop = 0x3C
+XAudioVoiceSlot_SetVolume = 0x5C
+XAudioSourceSlot_SubmitPacket = 0x1C
+XAudioSourceSlot_GetPacketPosition = 0x3C
+XAudioSourceSlot_SetPacketPosition = 0x40
+XAudioSourceSlot_SetPacketLoopCount = 0x48
+XAudioSourceSlot_GetStreamPosition = 0x50
+XAudioSourceSlot_SetPitch = 0x60

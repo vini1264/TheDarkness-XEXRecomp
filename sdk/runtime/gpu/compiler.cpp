@@ -1,0 +1,462 @@
+#include "gpu/compiler.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// IUnknown and IStream, left out by a lean windows.h
+#include <objidl.h>
+#include <d3dcompiler.h>
+#include <dxcapi.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+
+#include "app/app.h"
+#include "core/log.h"
+
+namespace gpu {
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+// raise when the translator's output changes
+constexpr uint64_t kCacheVersion = 2;
+constexpr uint64_t kCheckSeed = 0x5EC0D0C4EC4ull;  // second hash, so a key collision is a miss
+constexpr uint32_t kShaderMagic[kShaderTargets] = {0x4C495844, 0x43425844, 0x56525053};
+const wchar_t* const kShaderFiles[kShaderTargets] = {L"shaders.bin", L"shaders_dxbc.bin", L"shaders_spirv.bin"};
+constexpr uint64_t kMaxShaderFile = 2ull << 30;  // started over past this
+
+// cache\shaders.bin: header, then Record + code per shader
+struct FileHeader {
+    uint32_t magic;
+    uint32_t version;
+};
+struct Record {
+    uint64_t key;
+    uint64_t check;
+    uint32_t size;
+    uint32_t sum;
+};
+
+struct Shaders {
+    struct Entry {
+        uint64_t check;
+        size_t offset;
+        uint32_t size;
+    };
+    std::mutex lock;
+    bool opened = false;
+    std::vector<uint8_t> data;
+    std::unordered_map<uint64_t, Entry> index;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    ShaderTarget target = ShaderTarget::Dxil;
+};
+
+struct Job {
+    std::function<void()> run;
+    const Wanted* wanted = nullptr;
+    bool later = false;
+    bool idle = false;
+};
+
+struct Pool {
+    std::mutex lock;
+    std::condition_variable wake;
+    std::deque<Job> first;
+    std::deque<Job> jobs;
+    bool started = false;
+    bool boost_started = false;
+    std::atomic<bool> boost_raises{false};
+    std::atomic<uint64_t> boost_until{0};
+};
+
+// never freed: build threads may still run at exit
+Shaders& S(ShaderTarget target) {
+    static Shaders* s[kShaderTargets] = {};
+    static std::once_flag made;
+    std::call_once(made, [] {
+        for (size_t i = 0; i < kShaderTargets; i++) {
+            s[i] = new Shaders;
+            s[i]->target = ShaderTarget(i);
+        }
+    });
+    return *s[size_t(target)];
+}
+Pool& P() {
+    static Pool* p = new Pool;
+    return *p;
+}
+
+DxcCreateInstanceProc LoadDxc() {
+    HMODULE m = LoadLibraryW(L"dxcompiler.dll");
+    auto create = m ? reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(m, "DxcCreateInstance")) : nullptr;
+    if (!create) LOGE("dxcompiler.dll was not found beside the exe, shaders cannot be built");
+    return create;
+}
+
+// one per thread: not thread safe
+IDxcCompiler3* ThreadCompiler() {
+    static DxcCreateInstanceProc create = LoadDxc();
+    thread_local ComPtr<IDxcCompiler3> compiler;
+    if (!compiler && create) create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler));
+    return compiler.Get();
+}
+
+bool Compile(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& dxil) {
+    IDxcCompiler3* compiler = ThreadCompiler();
+    if (!compiler) return false;
+    DxcBuffer src{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
+    // IEEE strict, so the same microcode rounds the same everywhere
+    const wchar_t* args[] = {L"-E", L"main", L"-T", profile, L"-HV", L"2021", L"-O3", L"-Gis", L"-Qstrip_debug",
+                             L"-Qstrip_reflect"};
+    ComPtr<IDxcResult> result;
+    if (FAILED(compiler->Compile(&src, args, UINT32(std::size(args)), nullptr, IID_PPV_ARGS(&result)))) {
+        return false;
+    }
+    HRESULT status = E_FAIL;
+    result->GetStatus(&status);
+    if (FAILED(status)) {
+        ComPtr<IDxcBlobUtf8> err;
+        result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&err), nullptr);
+        LOGE("shader compile failed: %s", err && err->GetStringLength() ? err->GetStringPointer() : "?");
+        return false;
+    }
+    ComPtr<IDxcBlob> obj;
+    result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&obj), nullptr);
+    if (!obj) return false;
+    auto* p = static_cast<const uint8_t*>(obj->GetBufferPointer());
+    dxil.assign(p, p + obj->GetBufferSize());
+    return true;
+}
+
+// SPIR-V 1.3, D3D cbuffer layout
+bool CompileSpirv(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& spirv) {
+    IDxcCompiler3* compiler = ThreadCompiler();
+    if (!compiler) return false;
+    DxcBuffer src{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
+    std::wstring pass_t = std::to_wstring(kSpirvPassTexture);
+    std::wstring pass_s = std::to_wstring(kSpirvPassSampler);
+    std::wstring pass_u = std::to_wstring(kSpirvPassStorage);
+    std::wstring stage_s = std::to_wstring(kSpirvSamplerBinding);
+    const wchar_t* args[] = {L"-spirv", L"-E", L"main", L"-T", profile, L"-HV", L"2021", L"-O3",
+                             L"-fspv-target-env=vulkan1.3", L"-fvk-use-dx-layout", L"-fvk-use-dx-position-w",
+                             L"-fvk-t-shift", pass_t.c_str(), L"0", L"-fvk-s-shift", pass_s.c_str(), L"0",
+                             L"-fvk-u-shift", pass_u.c_str(), L"0", L"-fvk-s-shift", stage_s.c_str(), L"1",
+                             L"-fvk-s-shift", stage_s.c_str(), L"2", L"-fvk-s-shift", stage_s.c_str(), L"3"};
+    ComPtr<IDxcResult> result;
+    if (FAILED(compiler->Compile(&src, args, UINT32(std::size(args)), nullptr, IID_PPV_ARGS(&result)))) {
+        return false;
+    }
+    HRESULT status = E_FAIL;
+    result->GetStatus(&status);
+    if (FAILED(status)) {
+        ComPtr<IDxcBlobUtf8> err;
+        result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&err), nullptr);
+        LOGE("shader compile failed: %s", err && err->GetStringLength() ? err->GetStringPointer() : "?");
+        return false;
+    }
+    ComPtr<IDxcBlob> obj;
+    result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&obj), nullptr);
+    if (!obj) return false;
+    auto* p = static_cast<const uint8_t*>(obj->GetBufferPointer());
+    spirv.assign(p, p + obj->GetBufferSize());
+    return true;
+}
+
+// FXC level 3 takes far longer on these shaders
+bool CompileFxc(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& dxbc) {
+    char target[16] = {};
+    for (size_t i = 0; i + 1 < std::size(target) && profile[i]; i++) target[i] = char(profile[i]);
+    UINT flags = D3DCOMPILE_IEEE_STRICTNESS;
+    ComPtr<ID3DBlob> obj;
+    ComPtr<ID3DBlob> err;
+    HRESULT hr = D3DCompile(hlsl.data(), hlsl.size(), nullptr, nullptr, nullptr, "main", target, flags, 0, &obj, &err);
+    if (FAILED(hr) || !obj) {
+        LOGE("shader compile failed: %s", err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
+        return false;
+    }
+    auto* p = static_cast<const uint8_t*>(obj->GetBufferPointer());
+    dxbc.assign(p, p + obj->GetBufferSize());
+    return true;
+}
+
+uint64_t KeyOf(const std::string& hlsl, const wchar_t* profile) {
+    uint64_t key = Hash64(hlsl.data(), hlsl.size(), kCacheVersion);
+    return Hash64(profile, wcslen(profile) * sizeof(wchar_t), key);
+}
+
+uint64_t CheckOf(const std::string& hlsl) { return Hash64(hlsl.data(), hlsl.size(), kCheckSeed); }
+
+bool ReadAll(HANDLE h, std::vector<uint8_t>& out) {
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || uint64_t(size.QuadPart) > kMaxShaderFile) return false;
+    out.resize(size_t(size.QuadPart));
+    DWORD read = 0;
+    return out.empty() || (ReadFile(h, out.data(), DWORD(out.size()), &read, nullptr) && read == out.size());
+}
+
+// appended whole in one write
+void Append(HANDLE h, const void* p, size_t n) {
+    OVERLAPPED at{};
+    at.Offset = at.OffsetHigh = 0xFFFFFFFF;
+    DWORD done = 0;
+    WriteFile(h, p, DWORD(n), &done, &at);
+}
+
+size_t Index(Shaders& s) {
+    FileHeader want{kShaderMagic[size_t(s.target)], uint32_t(kCacheVersion)};
+    if (s.data.size() < sizeof(want) || std::memcmp(s.data.data(), &want, sizeof(want)) != 0) return 0;
+    size_t good = sizeof(want);
+    while (s.data.size() - good >= sizeof(Record)) {
+        Record r;
+        std::memcpy(&r, s.data.data() + good, sizeof(r));
+        size_t at = good + sizeof(r);
+        if (r.size > s.data.size() - at || uint32_t(Hash64(s.data.data() + at, r.size)) != r.sum) break;
+        s.index[r.key] = {r.check, at, r.size};
+        good = at + r.size;
+    }
+    return good;
+}
+
+void Open(Shaders& s) {
+    s.opened = true;
+    std::filesystem::path path = ShareDir() / kShaderFiles[size_t(s.target)];
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    s.file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (s.file == INVALID_HANDLE_VALUE) {
+        LOGE("shader cache: %s cannot be opened (%lu)", path.string().c_str(), GetLastError());
+        return;
+    }
+    size_t good = ReadAll(s.file, s.data) ? Index(s) : 0;
+    if (good < s.data.size() || !good) {
+        LARGE_INTEGER end;
+        end.QuadPart = LONGLONG(good);
+        SetFilePointerEx(s.file, end, nullptr, FILE_BEGIN);
+        SetEndOfFile(s.file);
+        s.data.resize(good);
+    }
+    if (!good) {
+        s.index.clear();
+        FileHeader fh{kShaderMagic[size_t(s.target)], uint32_t(kCacheVersion)};
+        Append(s.file, &fh, sizeof(fh));
+    }
+    LOGR("shader cache %ls: %zu shaders, %.1f MB", kShaderFiles[size_t(s.target)], s.index.size(), good / 1048576.0);
+}
+
+void Add(ShaderTarget target, uint64_t key, uint64_t check, const std::vector<uint8_t>& dxil) {
+    Record r{key, check, uint32_t(dxil.size()), uint32_t(Hash64(dxil.data(), dxil.size()))};
+    Shaders& s = S(target);
+    std::lock_guard lock(s.lock);
+    size_t at = s.data.size();
+    s.data.resize(at + sizeof(r) + r.size);
+    std::memcpy(&s.data[at], &r, sizeof(r));
+    std::memcpy(&s.data[at + sizeof(r)], dxil.data(), r.size);
+    s.index[key] = {check, at + sizeof(r), r.size};
+    if (s.file != INVALID_HANDLE_VALUE) Append(s.file, &s.data[at], sizeof(r) + r.size);
+}
+
+// shaders before jobs, the one a draw asked for last first
+std::pair<int, uint64_t> Rank(const Job& j) {
+    if (j.idle) return {-1, 0};
+    if (!j.wanted) return {0, 0};
+    return {j.later ? 1 : 2, j.wanted->load(std::memory_order_relaxed)};
+}
+
+std::function<void()> Take(Pool& p) {
+    bool first = !p.first.empty();
+    std::deque<Job>& from = first ? p.first : p.jobs;
+    auto best = from.begin();
+    if (!first) {
+        for (auto it = from.begin(); it != from.end(); ++it) {
+            if (Rank(*it) > Rank(*best)) best = it;
+        }
+    }
+    std::function<void()> job = std::move(best->run);
+    from.erase(best);
+    return job;
+}
+
+// separate pipeline thread, never behind a shader compile
+enum class Builder { Shaders, Pipelines, Boost };
+
+bool Boosted(const Pool& p) { return GetTickCount64() < p.boost_until.load(std::memory_order_relaxed); }
+
+bool Raised(const Pool& p) { return Boosted(p) && p.boost_raises.load(std::memory_order_relaxed); }
+
+bool HasWork(const Pool& p, Builder kind) {
+    if (kind == Builder::Boost && !Boosted(p)) return false;
+    return !p.first.empty() || ((kind != Builder::Pipelines || Raised(p)) && !p.jobs.empty());
+}
+
+void Run(Builder kind) {
+    SetThreadDescription(GetCurrentThread(), kind == Builder::Pipelines ? L"pipeline build" : L"shader build");
+    Pool& p = P();
+    int priority = THREAD_PRIORITY_ERROR_RETURN;
+    for (;;) {
+        std::function<void()> job;
+        {
+            std::unique_lock lock(p.lock);
+            p.wake.wait(lock, [&] { return HasWork(p, kind); });
+            job = Take(p);
+        }
+        // builds only use what the game leaves
+        int want = Raised(p) ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL;
+        if (want != priority) SetThreadPriority(GetCurrentThread(), want);
+        priority = want;
+        job();
+    }
+}
+
+// half the cores; more stuttered the game
+int BuildThreads() { return std::clamp(int(std::thread::hardware_concurrency()) / 2 - 2, 1, 6); }
+
+constexpr uint64_t kBuildBytes = 256ull << 20;  // DXC peak memory, with room
+
+int BoostedThreads() {
+    int cores = int(std::thread::hardware_concurrency());
+    int title_cores = cores <= 4 ? 2 : 1;
+    MEMORYSTATUSEX m{sizeof(m)};
+    uint64_t by_memory = GlobalMemoryStatusEx(&m) ? m.ullAvailPhys / kBuildBytes : 0;
+    return int(std::min<uint64_t>(uint64_t(std::max(cores - title_cores, 0)), by_memory));
+}
+
+void Queue(Job job, bool first) {
+    Pool& p = P();
+    {
+        std::lock_guard lock(p.lock);
+        if (first) p.first.push_front(std::move(job));
+        else p.jobs.push_back(std::move(job));
+        if (!p.started) {
+            p.started = true;
+            int n = BuildThreads();
+            for (int i = 0; i < n; i++) std::thread(Run, Builder::Shaders).detach();
+            std::thread(Run, Builder::Pipelines).detach();
+            LOGR("shader build threads: %d, plus one for pipelines", n);
+        }
+    }
+    p.wake.notify_all();
+}
+
+}  // namespace
+
+uint64_t Hash64(const void* data, size_t n, uint64_t seed) {
+    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+    auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h = seed ^ (n * kMul);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, p + i, 8);
+        h = (h ^ v) * kMul;
+        h ^= h >> 29;
+    }
+    uint64_t tail = 0;
+    std::memcpy(&tail, p + i, n - i);
+    h = (h ^ tail) * kMul;
+    return h ^ (h >> 32);
+}
+
+HlslKey KeyHlsl(const std::string& hlsl, const wchar_t* profile) { return {KeyOf(hlsl, profile), CheckOf(hlsl)}; }
+
+bool FindHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code, ShaderTarget target) {
+    return FindDxil(KeyHlsl(hlsl, profile), code, target);
+}
+
+bool FindDxil(const HlslKey& k, std::vector<uint8_t>& code, ShaderTarget target) {
+    Shaders& s = S(target);
+    std::lock_guard lock(s.lock);
+    if (!s.opened) Open(s);
+    auto it = s.index.find(k.key);
+    if (it == s.index.end() || it->second.check != k.check) return false;
+    const uint8_t* p = s.data.data() + it->second.offset;
+    code.assign(p, p + it->second.size);
+    return true;
+}
+
+bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code, ShaderTarget target) {
+    if (FindHlsl(hlsl, profile, code, target)) return true;
+    bool made = false;
+    if (target == ShaderTarget::Dxbc) made = CompileFxc(hlsl, profile, code);
+    if (target == ShaderTarget::Dxil) made = Compile(hlsl, profile, code);
+    if (target == ShaderTarget::Spirv) made = CompileSpirv(hlsl, profile, code);
+    if (!made) return false;
+    Add(target, KeyOf(hlsl, profile), CheckOf(hlsl), code);
+    return true;
+}
+
+uint64_t ShaderCacheBytes(ShaderTarget target) {
+    std::error_code ec;
+    uint64_t bytes = std::filesystem::file_size(ShareDir() / kShaderFiles[size_t(target)], ec);
+    return ec ? 0 : bytes;
+}
+
+std::filesystem::path ShareDir() {
+    static const std::filesystem::path dir = [] {
+        std::filesystem::path share = app::ExeDir() / "share";
+        std::filesystem::path cache = app::ExeDir() / "cache";
+        std::error_code ec;
+        std::filesystem::create_directories(share, ec);
+        const wchar_t* const moved[] = {L"shaders.bin",      L"shaders_dxbc.bin",  L"shaders_spirv.bin",
+                                        L"recipes_all.bin",  L"microcode_all.bin", L"shaders_prepared.txt"};
+        size_t count = 0;
+        for (const wchar_t* name : moved) {
+            if (!std::filesystem::exists(cache / name, ec) || std::filesystem::exists(share / name, ec)) continue;
+            std::filesystem::rename(cache / name, share / name, ec);
+            if (!ec) count++;
+        }
+        if (count) LOGR("shaders: %zu files moved from cache to share", count);
+        return share;
+    }();
+    return dir;
+}
+
+void Post(std::function<void()> job, bool first) { Queue(Job{std::move(job)}, first); }
+
+void PostIdle(std::function<void()> job) { Queue(Job{std::move(job), nullptr, false, true}, false); }
+
+void Want(Wanted& wanted) {
+    uint64_t now = GetTickCount64();
+    if (wanted.load(std::memory_order_relaxed) != now) wanted.store(now, std::memory_order_relaxed);
+}
+
+void PostShader(std::function<void()> job, const Wanted& wanted, bool later) {
+    Queue(Job{std::move(job), &wanted, later}, false);
+}
+
+void BoostBuilds(uint32_t ms) {
+    Pool& p = P();
+    bool waking = false;
+    {
+        std::lock_guard lock(p.lock);
+        waking = !Boosted(p);
+        p.boost_until = GetTickCount64() + ms;
+        if (!p.boost_started) {
+            p.boost_started = true;
+            int boosted = BoostedThreads();
+            int extra = std::max(boosted - BuildThreads() - 1, 0);
+            p.boost_raises = boosted >= BuildThreads() + 1;
+            for (int i = 0; i < extra; i++) std::thread(Run, Builder::Boost).detach();
+            LOGR("shader build threads: %d more while the title waits on its builds%s", extra,
+                 p.boost_raises ? ", at normal priority" : "");
+        }
+    }
+    if (waking) p.wake.notify_all();
+}
+
+}  // namespace gpu

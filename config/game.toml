@@ -1,0 +1,195 @@
+# Recompiler input for default.xex, written by xex_symbols
+# XDK 2.0.5632 had no signatures: [symbols] mapped by hand (see sdk/xdk/5632/layout.toml for the evidence)
+
+[xex]
+path = "assets/default.xex"
+title = 0x545407EE
+entry = 0x828AA3E8
+xdk = 5632
+out = "generated/game"
+partitions = 64
+library = "Darkness.dll"  # <exe>.dll, which the executable delay loads
+
+# extra entry points
+[functions]
+
+# functions the host replaces or calls by name, 0 where the image has none
+[symbols]
+D3D_InterruptHandler                 = 0x8285D7B0
+D3D_MakeSpace                        = 0x8285D468
+D3D_WaitForGpu                       = 0x8285DEB8
+D3DDevice_BeginTiling                = 0x82865208
+D3DDevice_ClearF                     = 0x828630D8
+D3DDevice_CreatePixelShader          = 0x82868300
+D3DDevice_CreateVertexShader         = 0x828686C8
+D3DDevice_DrawIndexedVertices        = 0x82868FE8
+D3DDevice_DrawIndexedVerticesUP      = 0
+D3DDevice_DrawVertices               = 0x82868C00
+D3DDevice_DrawVerticesUP             = 0
+D3DDevice_EndTiling                  = 0x82865788
+D3DDevice_Resolve                    = 0x82865FD0
+D3DDevice_SetPredication             = 0x82865098
+D3DDevice_SetViewport                = 0x82860DA0
+D3DDevice_Swap                       = 0x82867620
+D3DQuery_GetData                     = 0x82869AC0
+D3DQuery_Issue                       = 0x82869838
+XAudioCreateSourceVoice              = 0x828B0930
+XAudioCreateSubmixVoice              = 0x828B0990
+XAudioInitialize                     = 0x828B0648
+XAudioRegisterEffects                = 0x828B08A0
+XAudioRegisterRenderCallback         = 0x828B07A0
+XAudioShutDown                       = 0x828B0720
+XAudioSourceVoice_Discontinuity      = 0x828B05E0
+XAudioSourceVoice_FlushPackets       = 0x828B04E8
+XAudioSourceVoice_Start              = 0x828B0540
+XAudioSourceVoice_SubmitPacket       = 0x828B0488
+XAudioUnregisterEffects              = 0
+XAudioUnregisterRenderCallback       = 0x828B0820
+XAudioVoice_AddRef                   = 0x828B01E8
+XAudioVoice_GetVoiceState            = 0x828B03D8
+XAudioVoice_Release                  = 0x828B0250
+XAudioVoice_SetEffectParam           = 0x828B02B8
+XAudioVoice_SetVoiceOutput           = 0x828B0328
+XAudioVoice_SetVoiceOutputVolume     = 0x828B0380
+XAudioVoice_Stop                     = 0x828B0588
+
+[data]
+# Addresses and offsets the game's hooks in src/game use, by name (SYM_<name>): the recompiler moves the addresses
+# where a title update moved them, and [update.data] below gives the object fields the update moved.
+# 2D and front end
+Aspect_FadeBeginReturn  = 0x8235927C  # the fade's Util2D Begin (82359070) returning here: left unboxed
+Aspect_LevelFadeBeginReturn = 0x823F97DC  # the level's fade (823F9630) Util2D Begin returning here: left unboxed
+Fps_OverlayEmptyReturn  = 0x820E0A4C  # the app overlay's test of its message line (821F35F8), returning here
+Fps_OverlayTextReturn   = 0x820E0AA0  # the overlay's draw of that line (8234AFD8), returning here
+Fps_MenuFontReturn      = 0x8236DA34  # the menus' text draw asking the font manager (82343F28), returning here
+Intro_ScriptReturn      = 0x82367E4C  # 82367AA0 building the intro script's string (821F86A8), returning here
+Intro_Script            = 0x8207115C  # "cg_rootmenu('intro')"
+Intro_MainScript        = 0x820513AC  # "deferredscript (\"cg_rootmenu ('main')\")"
+FrontEnd_ScreenW        = 0x404       # the front end (CWFrontEnd_Mod): screen width and height, cursor x and y
+FrontEnd_ScreenH        = 0x408
+FrontEnd_CursorX        = 0x40C
+FrontEnd_CursorY        = 0x410
+Window_Inventory        = 0x8207BD18  # menu windows by their vtable: the journal's tabs
+Window_Map              = 0x8207BE88
+Window_Darkness         = 0x8207BFE0
+Window_SaveGames        = 0x820791E0  # Checkpoints' list (select_savegame)
+Window_Extras           = 0x82079490  # Extra Content's list
+Extras_List             = 0x1390      # Extra Content's items, in the object at its +1158
+# keys, glyphs and texts
+Binds_Reset             = 0x820E9D50  # every binding made again from the options registry
+Registry_SetInt         = 0x8275D498  # (registry, path, value, type)
+Registry_Find           = 0x8275CE18  # (node, name or path) -> node
+Registry_NodeVtable     = 0x82095798  # CRegistry_Dynamic
+StringTable_Set         = 0x8275D3C0  # (table, name, text)
+String_Vtable           = 0x82065568  # a string object
+String_Make             = 0x821F86A8  # (string, text)
+String_Destroy          = 0x821F8AD0
+String_Assign           = 0x821F8BF0  # (string, string): the text copied
+Time_Now                = 0x820C86A8  # (double out): seconds, the console renderer's clock
+Console_Run             = 0x8277B388  # (string, context, 0): a console command
+Console_Context         = 0x82051210
+Engine_Allocator        = 0x82A690FC  # the engine's allocator object, and its allocation 82215978
+Engine_Alloc            = 0x82215978
+Text_Draw               = 0x8234C680  # a text layout's draw, C string (8234C7E0 the string object one)
+Str_ButtonA             = 0x8206E644  # "GUI_Button_A"
+Wheel_IconsFrom         = 0x8216ADC0  # the wheel's icon lookups (82311100) return between these
+Wheel_IconsTo           = 0x8216AE40
+Wheel_EscReturn         = 0x8216A4D0
+Legend_PreloadReturn    = 0x82368AC8  # the legend textures' preload
+KeyPair_OrReturn        = 0x821C70B4  # the two keys' prompt (821C6530): its "or" (8234B410) returning here
+KeyPair_FirstReturn     = 0x821C71B8  # its first icon's quad (82347838) returning here
+KeyPair_SecondReturn    = 0x821C72F4  # its second's
+Input_ZeroTime          = 0x8209DCA8  # the 0.0 the console's input devices pass for an event's time
+# the player
+Player_LookScaleX       = 0x2284      # the look sensitivity the mouse divides by
+Player_LookScaleY       = 0x2288
+Player_TickFraction     = 40          # its fraction of a 30 Hz tick
+Player_AimState         = 10096       # 2 not aimed, 1 aiming, 0 aimed, 3 letting go
+Player_AimStart         = 10100       # the tick it began
+Player_AimQuery         = 7200        # the part of it 82128560 is asked about (r3), on the aim's way
+# the loader, sleeps and locks (hooks.cpp)
+Loader_Global           = 0x82A690F8  # its 64 holds the loader, less 128
+Loader_RunJobReturn     = 0x821F15E8  # 821F1548's calls, as it makes them
+Loader_WaitReturn       = 0x821F1604
+Sleep_LoaderRead        = 0x82206A90  # Sleep(1) returning here: the loader's wait for a read
+Sleep_JobWait           = 0x8222CD30  # a job waiting on a resource
+Sleep_LoaderWait        = 0x82209458
+Job_PumpReturn          = 0x825A4388  # the job queue pump in 825A4278's timed loop, returning here
+Spin_GuardRelease       = 0x8265F8A0  # a scoped spinlock guard's release
+
+# 8222CFA8, a job worker's batch: two spinlocks written inline (lwarx until 0, then 1, no pause), taken by the
+# host's backoff instead (src/game/hooks.cpp)
+[[hook]]
+at = 0x8222D6FC
+call = "TakeJobLockA"
+regs = ["r7", "r5", "r11"]
+on_true = 0x8222D738
+
+[[hook]]
+at = 0x8222E270
+call = "TakeJobLockB"
+regs = ["r6", "r5"]
+on_true = 0x8222E2C0
+
+[[hook]]
+at = 0x8237D9E4         # the cube menus' 2D, its layout centred by the viewport's size: the 16:9 box's (aspect.cpp)
+call = "BoxCubeLayout"
+regs = ["r1"]
+
+# the console's writes, left as their lock taken and let go (console_out.cpp): just after the lock
+[[hook]]
+at = 0x82783C0C         # echo, ConOut: the text in r30
+call = "ConsoleEcho"
+regs = ["r30"]
+
+[[hook]]
+at = 0x82783C74         # cls: its message at r1 + 80
+call = "ConsoleCls"
+regs = ["r1"]
+
+[[hook]]
+at = 0x82783CF0         # history: line r30 of the list at r28
+call = "ConsoleHistory"
+regs = ["r28", "r30"]
+
+[[hook]]
+at = 0x82782198         # a command's error: at r1 + 104
+call = "ConsoleError"
+regs = ["r1"]
+
+[[hook]]
+at = 0x82783D90         # help, commands: the list at r1 + 80, r31 left
+call = "ConsoleHelp"
+regs = ["r1", "r31"]
+
+[[hook]]
+at = 0x82782DBC         # a typed line compiled: the script in r4, 0 for none
+call = "ConsoleCompiled"
+regs = ["r4"]
+
+[[hook]]
+at = 0x82782E9C         # the same, the other way 82782D48 runs it
+call = "ConsoleCompiled"
+regs = ["r4"]
+
+# Title Update #1 (TU_1A581VE_0000004000000.0000000000081, in assets as the console downloads it): the whole image
+# linked again, its code moved; the fields of the player and the front end the hooks read moved with it (the same
+# reads in 823FCF68, 821570E8 and 82367F98 matched instruction by instruction)
+[[update]]
+sha1 = "e33f7f3aae10b77f7a7be5542ea09fc02636b805"
+
+[update.addresses]
+0x8237D9E4 = 0x823823DC  # BoxCubeLayout: the cube 2D's rectangle loads, other registers in the update
+
+[update.data]
+FrontEnd_ScreenW        = 0x414
+FrontEnd_ScreenH        = 0x418
+FrontEnd_CursorX        = 0x41C
+FrontEnd_CursorY        = 0x420
+Player_LookScaleX       = 0x22A4
+Player_LookScaleY       = 0x22A8
+Player_TickFraction     = 44
+Player_AimState         = 9916
+Player_AimStart         = 9920
+Player_AimQuery         = 7272
+Extras_List             = 0x1398

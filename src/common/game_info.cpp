@@ -1,0 +1,34 @@
+#include "app/app.h"
+#include "game/menu.h"
+#include "game/options.h"
+
+const app::GameInfo app::kGame = {
+    .title = L"The Darkness",
+    .short_title = L"Darkness",
+    .name = L"Darkness",
+    .log = "Darkness",
+    .settings = "settings.toml",
+    .splash = L"splash",
+    .missing = L"Put the game in the assets folder: its disc image (.iso), or default.xex with its folders beside it.",
+    .images = {{"default.xex", "Darkness"}},
+    .options = {
+        {"motion_blur", &options::motion_blur, nullptr},
+        {"skip_intro", &options::skip_intro, nullptr},
+        {"fov", nullptr, &options::fov},
+        {"fps_counter", &options::fps_counter, nullptr},
+        {"mouse_sensitivity", nullptr, &options::mouse_sensitivity},
+        {"aspect_ratio", nullptr, &options::aspect_ratio},
+    },
+    .load = key_binds::Load,
+    .save = nullptr,
+    .init = nullptr,
+    .loaded = nullptr,
+    .window = pc_controls::Start,
+    .message = menu::Message,
+    .ui = menu::Ui,
+    .pad = menu::Pad,
+    .rumble = nullptr,
+    .compiler_colours = {},
+    .shader_files = {"System\\Xenon\\ProgramCache.xpc"},
+    .display_aspect = aspect::DisplayAspect,
+};

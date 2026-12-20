@@ -1,0 +1,46 @@
+#pragma once
+// Math calls forwarded by the executable
+
+#define INFINITY ((float)(1e+300))
+#define NAN (__builtin_nanf("0"))
+
+#define FP_SUBNORMAL (-2)
+#define FP_NORMAL (-1)
+#define FP_ZERO 0
+#define FP_INFINITE 1
+#define FP_NAN 2
+
+namespace std {
+#define PPC_MATH1(name)                                               \
+    inline double name(double v) { return __builtin_##name(v); }      \
+    inline float name(float v) { return __builtin_##name##f(v); }
+#define PPC_MATH2(name)                                                        \
+    inline double name(double a, double b) { return __builtin_##name(a, b); }  \
+    inline float name(float a, float b) { return __builtin_##name##f(a, b); }
+PPC_MATH1(sqrt)
+PPC_MATH1(sin)
+PPC_MATH1(cos)
+PPC_MATH1(tan)
+PPC_MATH1(log2)
+PPC_MATH1(exp2)
+PPC_MATH1(fabs)
+PPC_MATH1(floor)
+PPC_MATH1(ceil)
+PPC_MATH1(trunc)
+PPC_MATH1(nearbyint)
+PPC_MATH2(atan2)
+PPC_MATH2(fmod)
+PPC_MATH2(remainder)
+#undef PPC_MATH1
+#undef PPC_MATH2
+inline double ldexp(double v, int e) { return __builtin_ldexp(v, e); }
+inline double frexp(double v, int* e) { return __builtin_frexp(v, e); }
+template <typename T>
+bool isnan(T v) { return __builtin_isnan(v); }
+template <typename T>
+bool isinf(T v) { return __builtin_isinf(v); }
+template <typename T>
+bool signbit(T v) { return __builtin_signbit(v); }
+template <typename T>
+int fpclassify(T v) { return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, v); }
+}  // namespace std

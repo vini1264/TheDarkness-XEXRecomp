@@ -1,0 +1,85 @@
+#pragma once
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "app/app.h"
+#include "gpu/shader_object.h"
+#include "gpu/state.h"
+
+namespace gpu {
+
+constexpr uint32_t kQuerySlots = 4096;  // occlusion query numbers wrap here
+
+inline uint32_t TitleSamples(uint64_t host, float scale) {
+    double title = scale > 1.0f ? double(host) / (double(scale) * double(scale)) : double(host);
+    return title + 0.5 < double(UINT32_MAX) ? uint32_t(title + 0.5) : UINT32_MAX;
+}
+
+inline bool LookupResolve(uint32_t w, uint32_t h) { return (w < h ? w : h) <= 32; }
+inline bool HeldResolve(uint32_t w, uint32_t h, const Rect& rect, bool depth) {
+    uint32_t rw = uint32_t(rect.x2 - rect.x1);
+    uint32_t rh = uint32_t(rect.y2 - rect.y1);
+    return LookupResolve(w, h) || (!depth && rw * 2 <= w && rh * 2 <= h);
+}
+
+// CreateShader and Info on the title's thread, the rest on the render thread
+class Backend {
+public:
+    virtual ~Backend() = default;
+    virtual bool Init(uint32_t width, uint32_t height) = 0;
+    // State::ps may be null
+    Shader* CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords);
+    const ShaderInfo& Info(const Shader* s) const { return s->info; }
+    virtual void Adopt(Shader& /*s*/, const std::string& /*hlsl*/) {}
+    virtual void Draw(const State& s, const DrawArgs& a) = 0;
+    // get fills draw i, once each, in order
+    using DrawSource = std::function<void(size_t, const State*&, const DrawArgs*&)>;
+    using DrawFinish = std::function<void(size_t)>;
+    virtual bool BatchesDraws() const { return false; }
+    virtual void DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish = {}) {
+        for (size_t i = 0; i < count; i++) {
+            const State* s = nullptr;
+            const DrawArgs* a = nullptr;
+            get(i, s, a);
+            if (finish) finish(i);
+            Draw(*s, *a);
+        }
+    }
+    virtual void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
+                       const Rect* rect) = 0;
+    virtual void Resolve(const State& s, const ResolveArgs& r) = 0;
+    // texture copies through guest memory
+    virtual void Copy(const CopyArgs&) {}
+    virtual void Present(const uint32_t front[6]) = 0;
+    virtual void SetGamma(const uint16_t* /*ramp*/) {}
+    virtual void BeginQuery(uint32_t query) = 0;
+    virtual void EndQuery(uint32_t query) = 0;
+    virtual bool QueryResult(uint32_t query, uint32_t& samples) = 0;
+    // big endian fence, written once the commands before ran
+    virtual void Signal(uint32_t* where, uint32_t value) { *where = value; }
+    virtual void PassSignals() {}
+    virtual void Run(std::function<void(Backend&, uint64_t)> job) { job(*this, 0); }
+    // any thread
+    virtual bool Lost() { return false; }
+};
+
+std::unique_ptr<Backend> CreateBackend();
+std::unique_ptr<Backend> CreateD3D11Backend();
+std::unique_ptr<Backend> CreateVulkanBackend();
+// always D3D12 with an extension
+app::Renderer Renderer(app::Renderer setting);
+bool Supported(app::Renderer r);
+void LogSupport();
+std::unique_ptr<Backend> CreateRenderer(app::Renderer setting);
+// records on the title's thread, runs on a render thread (threaded.cpp)
+std::unique_ptr<Backend> Threaded(app::Renderer renderer);
+[[noreturn]] void NoRenderer();
+
+// F3 frame capture
+inline std::atomic<bool> g_capture{false};
+
+}  // namespace gpu
