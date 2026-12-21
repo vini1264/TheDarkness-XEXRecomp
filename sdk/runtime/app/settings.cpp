@@ -130,6 +130,7 @@ void Load() {
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.msaa = t["msaa"].value_or(s.msaa);
     s.async_shaders = t["async_shaders"].value_or(s.async_shaders);
+    s.frame_log = t["frame_log"].value_or(s.frame_log);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
@@ -164,6 +165,7 @@ toml::table Table() {
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},
                   {"async_shaders", s.async_shaders},
+                  {"frame_log", s.frame_log},
                   {"custom_textures", s.custom_textures},
                   {"dump_textures", s.dump_textures},
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
@@ -234,16 +236,20 @@ Found FindMonitors() {
 
 }  // namespace
 
+std::atomic<uint32_t> g_display_gen{1};
+
+void DisplayChanged() { g_display_gen++; }
+
+// cached until the displays change: the menus read it every frame
 std::vector<Monitor> Monitors() {
-    // cached for a second
     static std::mutex lock;
     static std::vector<Monitor> list;
-    static ULONGLONG read = 0;
+    static uint32_t read = 0;
     std::lock_guard<std::mutex> guard(lock);
-    if (ULONGLONG now = GetTickCount64(); list.empty() || now - read >= 1000) {
+    if (uint32_t gen = g_display_gen; list.empty() || gen != read) {
         list.clear();
         for (const auto& [mon, m] : FindMonitors().monitors) list.push_back(m);
-        read = now;
+        read = gen;
     }
     return list;
 }
@@ -280,15 +286,15 @@ Mode Desktop() {
     return {uint32_t(GetSystemMetrics(SM_CXSCREEN)), uint32_t(GetSystemMetrics(SM_CYSCREEN))};
 }
 
+// cached until the displays or the chosen monitor change
 std::vector<Mode> Resolutions() {
-    // cached for a second or until the monitor changes
     static std::mutex lock;
     static std::vector<Mode> list;
-    static ULONGLONG read = 0;
+    static uint32_t read = 0;
     static uint32_t read_monitor = 0;
     const uint32_t monitor = Get().monitor;
     std::lock_guard<std::mutex> guard(lock);
-    if (ULONGLONG now = GetTickCount64(); list.empty() || monitor != read_monitor || now - read >= 1000) {
+    if (uint32_t gen = g_display_gen; list.empty() || monitor != read_monitor || gen != read) {
         list.clear();
         HMONITOR mon = static_cast<HMONITOR>(GameMonitor());
         MONITORINFOEXW mi{};
@@ -308,7 +314,7 @@ std::vector<Mode> Resolutions() {
         list.erase(std::unique(list.begin(), list.end(),
                                [](const Mode& a, const Mode& b) { return a.width == b.width && a.height == b.height; }),
                    list.end());
-        read = now;
+        read = gen;
         read_monitor = monitor;
     }
     return list;

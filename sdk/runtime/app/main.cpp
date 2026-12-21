@@ -10,9 +10,12 @@
 #include <timeapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <csignal>
 #include <cwchar>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -38,6 +41,18 @@ constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2;
 bool g_mode_changed = false;
 std::wstring g_mode_device;
 bool g_apply_posted = false;
+std::atomic<uint32_t> g_refresh{0};
+
+// on the window thread, not per frame
+void ReadRefreshRate() {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    bool ok = GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi) &&
+              EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1;
+    g_refresh = ok ? mode.dmDisplayFrequency : 0;
+}
 
 LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
     // no guest memory in the dump; registers go to the log
@@ -119,6 +134,7 @@ void ApplyNow() {
         SetWindowLongPtrW(g_hwnd, GWL_STYLE, WS_POPUP | visible);
         SetWindowPos(g_hwnd, HWND_NOTOPMOST, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED);
     }
+    ReadRefreshRate();
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -172,6 +188,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             return 0;
+        case WM_DISPLAYCHANGE:
+            DisplayChanged();
+            ReadRefreshRate();
+            break;
+        case WM_EXITSIZEMOVE:
+            ReadRefreshRate();
+            break;
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
@@ -210,36 +233,72 @@ void OpenGameWindow(bool apply) { SendMessageW(g_hwnd, kOpenWindow, apply, 0); }
 
 namespace {
 
-// refresh rate, reread every second
-uint32_t RefreshRate() {
-    static uint32_t rate = 0;
-    static ULONGLONG next = 0;
-    if (ULONGLONG now = GetTickCount64(); now >= next) {
-        next = now + 1000;
-        MONITORINFOEXW mi{};
-        mi.cbSize = sizeof(mi);
-        DEVMODEW mode{};
-        mode.dmSize = sizeof(mode);
-        rate = GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi) &&
-                       EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1
-                   ? mode.dmDisplayFrequency
-                   : 0;
-    }
-    return rate;
-}
+uint32_t RefreshRate() { return g_refresh.load(std::memory_order_relaxed); }
+
+using Clock = std::chrono::steady_clock;
+std::atomic<int64_t> g_swap_ns{0};
+Clock::time_point g_pace_in, g_pace_out;
+
+double Ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 
 }  // namespace
 
+void NoteSwap() {
+    static Clock::time_point last;
+    auto now = Clock::now();
+    if (last.time_since_epoch().count()) g_swap_ns = (now - last).count();
+    last = now;
+}
+
+// one CSV row per present
+void Presented() {
+    if (!Get().frame_log) return;
+    static std::mutex lock;
+    static std::string rows;
+    static Clock::time_point start, prev;
+    static bool opened = [] {
+        FILE* f = _wfopen((ExeDir() / "logs" / "frametimes.csv").c_str(), L"w");
+        if (!f) return false;
+        std::fprintf(f, "# refresh %u, fps_cap %u, vsync %d, %s\n", RefreshRate(), Get().fps_cap, Get().vsync,
+                     RendererName(Get().renderer));
+        std::fprintf(f, "time_ms,frame_ms,pace_ms,present_ms,game_ms\n");
+        start = prev = g_pace_out;
+        // disk writes off the render thread: a flush here stalled frames
+        std::thread([f] {
+            std::string out;
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                {
+                    std::lock_guard guard(lock);
+                    out.swap(rows);
+                }
+                std::fwrite(out.data(), 1, out.size(), f);
+                std::fflush(f);
+                out.clear();
+            }
+        }).detach();
+        return true;
+    }();
+    if (!opened) return;
+    char row[96];
+    int n = std::snprintf(row, sizeof(row), "%.3f,%.3f,%.3f,%.3f,%.3f\n", Ms(g_pace_out - start),
+                          Ms(g_pace_out - prev), Ms(g_pace_out - g_pace_in), Ms(Clock::now() - g_pace_out),
+                          g_swap_ns.load() / 1e6);
+    prev = g_pace_out;
+    std::lock_guard guard(lock);
+    rows.append(row, size_t(n));
+}
+
 void Pace() {
-    using clock = std::chrono::steady_clock;
+    using clock = Clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
     // rate - rate^2/3600 (138 at 144 Hz)
     if (cap == kFpsCapVrr) cap = RefreshRate() - RefreshRate() * RefreshRate() / 3600;
-    auto now = clock::now();
+    auto now = g_pace_in = clock::now();
     if (!cap) {
-        next = now;
+        next = g_pace_out = now;
         return;
     }
     auto period = std::chrono::nanoseconds(1000000000ull / cap);
@@ -250,6 +309,7 @@ void Pace() {
     if (auto left = next - clock::now(); left > kSpin)
         kernel::SleepHost(std::chrono::duration_cast<std::chrono::nanoseconds>(left - kSpin).count());
     while (clock::now() < next) YieldProcessor();
+    g_pace_out = clock::now();
 }
 
 }  // namespace app
@@ -293,6 +353,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     RegisterClassExW(&wc);
     app::g_hwnd = CreateWindowExW(0, wc.lpszClassName, app::kGame.title, WS_POPUP, 0, 0, 1280, 720,
                                   nullptr, nullptr, inst, nullptr);
+    app::ReadRefreshRate();
     if (app::HandingOver()) {
         app::ApplyNow();
     } else if (!splash) {

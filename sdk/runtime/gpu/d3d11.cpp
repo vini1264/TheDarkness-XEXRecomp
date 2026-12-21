@@ -2396,6 +2396,7 @@ void D3D11Backend::ShowFrame(const xenos::TextureFetch& t) {
     app::Pace();  // fps cap right before present
     bool vsync = app::Get().vsync;
     HRESULT hr = swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    app::Presented();
     if (FAILED(hr) && !std::exchange(present_failed_, true)) {
         uint32_t why = uint32_t(dev_->GetDeviceRemovedReason());
         LOGE("D3D11: present failed %08X, device removed for %08X", uint32_t(hr), why);

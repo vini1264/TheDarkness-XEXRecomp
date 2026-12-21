@@ -4278,6 +4278,7 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
     pi.pImageIndices = &index;
     app::Pace();  // fps cap right before present
     VkResult r = vkQueuePresentKHR(queue_, &pi);
+    app::Presented();
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) swap_stale_ = true;
     if (r == VK_ERROR_DEVICE_LOST && !lost_.exchange(true)) LOGE("Vulkan: present lost the GPU");
     if (shot) {

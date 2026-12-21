@@ -44,6 +44,7 @@ struct Settings {
     uint32_t aniso = 0;  // 0 off
     uint32_t msaa = 0;  // 0 off
     bool async_shaders = true;  // settings file only
+    bool frame_log = false;  // logs/frametimes.csv, settings file only
     bool custom_textures = true;
     bool dump_textures = false;
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
@@ -74,6 +75,7 @@ struct Monitor {
     bool primary;
 };
 std::vector<Monitor> Monitors();
+void DisplayChanged();  // drops the monitor and mode lists
 int MonitorIndex(const std::vector<Monitor>& list);
 std::string MonitorName(const Monitor& m);
 void* GameMonitor();  // primary when none matches
@@ -175,6 +177,8 @@ extern const GameInfo kGame;
 
 // fps cap, on the render thread before Present
 void Pace();
+void Presented();  // after Present, for the frame log
+void NoteSwap();  // title swap, for the frame log
 // focus pause
 void WaitWhileUnfocused();
 

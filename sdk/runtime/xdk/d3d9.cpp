@@ -1553,6 +1553,7 @@ HLE_FUNC(D3DDevice_Swap) {
     static thread_local bool raised = (kernel::RaiseFrameThread(), true);
     (void)raised;
     app::WaitWhileUnfocused();
+    app::NoteSwap();
     app::SplashFirstFrame();
     app::HandoverSwap();
     {
