@@ -158,6 +158,16 @@ const Item kGraphics[] = {
 };
 
 const Item kGame[] = {
+    {"LANGUAGE", "Language (restart)", 1,
+     [] {
+         const std::vector<app::GameLanguage>& list = app::Languages();
+         for (size_t i = 0; i < list.size(); i++)
+             if (list[i].id == S().language) return int(i) + 1;
+         return S().language ? -1 : 0;
+     },
+     [](int i) { S().language = i ? app::Languages()[i - 1].id : 0; },
+     [](int i) -> std::string { return i ? app::Languages()[i - 1].name : "Windows"; },
+     [] { return int(app::Languages().size()) + 1; }},
     {"MOUSESENS", "Mouse sensitivity", 14, [] { return Nearest(kSens, options::mouse_sensitivity); },
      [](int i) { options::mouse_sensitivity = kSens[i]; },
      [](int i) -> std::string {

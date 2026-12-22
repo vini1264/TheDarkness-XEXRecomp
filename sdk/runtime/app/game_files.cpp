@@ -64,7 +64,18 @@ void AddUpdate(const fs::path& assets, GameFiles& game) {
     }
 }
 
+std::vector<GameLanguage> g_languages;
+
 }  // namespace
+
+const std::vector<GameLanguage>& Languages() { return g_languages; }
+
+void FindLanguages(const GameFiles& game) {
+    const kernel::Disc* disc = kernel::MountedDisc();
+    std::error_code ec;
+    for (const GameLanguage& l : kGame.languages)
+        if (disc ? disc->Find(l.folder) != nullptr : fs::is_directory(game.dir / l.folder, ec)) g_languages.push_back(l);
+}
 
 std::string Sha1(const std::vector<uint8_t>& data) {
     alignas(8) uint8_t ctx[128];

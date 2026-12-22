@@ -30,5 +30,12 @@ const app::GameInfo app::kGame = {
     .rumble = nullptr,
     .compiler_colours = {},
     .shader_files = {"System\\Xenon\\ProgramCache.xpc"},
+    .languages = {
+        {app::kEnglish, "English", "Content_Eng"},
+        {app::kFrench, "French", "Content_Fre"},
+        {app::kGerman, "German", "Content_Ger"},
+        {app::kItalian, "Italian", "Content_Ita"},
+        {app::kSpanish, "Spanish", "Content_Spa"},
+    },
     .display_aspect = aspect::DisplayAspect,
 };

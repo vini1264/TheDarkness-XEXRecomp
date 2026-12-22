@@ -376,8 +376,9 @@ float RenderScale(uint32_t guest_height) {
 
 uint32_t ResolveLanguage(uint32_t setting) {
     uint32_t language = setting ? setting : SystemLanguage();
-    const std::vector<uint32_t>& shipped = kGame.languages;
-    return std::find(shipped.begin(), shipped.end(), language) != shipped.end() ? language : uint32_t(kEnglish);
+    for (const GameLanguage& l : Languages())
+        if (l.id == language) return language;
+    return kEnglish;
 }
 
 uint32_t BootLanguage() {

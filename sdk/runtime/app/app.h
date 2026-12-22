@@ -82,6 +82,13 @@ void* GameMonitor();  // primary when none matches
 Mode Output();
 Mode CachedOutput();
 float RenderScale(uint32_t guest_height);
+struct GameLanguage {
+    uint32_t id;
+    const char* name;
+    const char* folder;  // its files in the game
+};
+// GameInfo::languages the player's copy has
+const std::vector<GameLanguage>& Languages();
 // falls back to English
 uint32_t ResolveLanguage(uint32_t setting);
 // resolved at startup
@@ -99,6 +106,7 @@ struct GameFiles {
     const char* config = nullptr;
 };
 bool FindGame(GameFiles& game);
+void FindLanguages(const GameFiles& game);
 std::string Sha1(const std::vector<uint8_t>& data);
 // builds <exe>.dll from the game when missing or stale
 bool PrepareGameCode(const GameFiles& game);
@@ -169,7 +177,7 @@ struct GameInfo {
     WindowColours compiler_colours{};
     // shader archives prebuilt on first start
     std::vector<const char*> shader_files;
-    std::vector<uint32_t> languages;  // English when empty
+    std::vector<GameLanguage> languages;  // English when empty
     // 0 or null for 16:9
     float (*display_aspect)() = nullptr;
 };

@@ -337,6 +337,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     app::GameFiles game;
     if (!app::FindGame(game)) return 1;
+    app::FindLanguages(game);
     if (!app::PrepareGameCode(game)) return 1;
     app::PrepareShaders(game);
 

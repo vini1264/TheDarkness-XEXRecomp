@@ -318,6 +318,27 @@ void Ui(double fps) {
             ImGui::SetItemTooltip("Raw mouse input, no acceleration: 0.022 degrees a count at 1.00 (as most PC "
                                   "shooters). The game's own look inversion applies");
         }
+        {
+            uint32_t& language = app::Get().language;
+            const char* shown = "Windows language";
+            for (const app::GameLanguage& l : app::Languages())
+                if (l.id == language) shown = l.name;
+            if (ImGui::BeginCombo("Language", shown)) {
+                if (ImGui::Selectable("Windows language", language == 0)) {
+                    language = 0;
+                    changed = true;
+                }
+                for (const app::GameLanguage& l : app::Languages()) {
+                    if (ImGui::Selectable(l.name, l.id == language)) {
+                        language = l.id;
+                        changed = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SetItemTooltip("The game's text and subtitles, from the next start. English when the game doesn't "
+                                  "have the Windows language");
+        }
         changed |= ImGui::Checkbox("Skip intro", &options::skip_intro);
         ImGui::SetItemTooltip("Next boot goes straight to the main menu: no legal screen, warnings or logo videos");
         changed |= ImGui::Checkbox("Achievement pop-up", &app::Get().achievement_popup);
