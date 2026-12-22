@@ -288,19 +288,27 @@ void DrawKey(PPCContext& ctx, uint8_t* base, uint32_t painter, uint32_t clip, ui
     g_drawing = false;
 }
 
+// both used at once: the one shown stays until left alone
+void Note(bool keyboard) {
+    constexpr uint64_t kIdle = 500;  // ms
+    static std::atomic<uint64_t> used[2];
+    uint64_t now = GetTickCount64();
+    used[keyboard] = now;
+    if (g_kbm == keyboard || now - used[!keyboard] < kIdle) return;
+    if (g_kbm.exchange(keyboard) != keyboard) g_texts_stale = true;
+}
+
 }  // namespace
 
 bool Keyboard() { return g_kbm; }
 
-void NoteKeyboard() {
-    if (!g_kbm.exchange(true)) g_texts_stale = true;
-}
+void NoteKeyboard() { Note(true); }
 
 void NotePad(const input::Pad& pad) {
     if (!pad.connected) return;
     bool used = pad.buttons || pad.left_trigger > 60 || pad.right_trigger > 60 || std::abs(pad.lx) > 16000 ||
                 std::abs(pad.ly) > 16000 || std::abs(pad.rx) > 16000 || std::abs(pad.ry) > 16000;
-    if (used && g_kbm.exchange(false)) g_texts_stale = true;
+    if (used) Note(false);
 }
 
 bool TakeTextsStale() { return g_texts_stale.exchange(false); }

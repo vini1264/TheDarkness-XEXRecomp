@@ -290,6 +290,15 @@ PPC_FUNC(sub_820E9D50) {
     __imp__sub_820E9D50(ctx, base);
 }
 
+// The client's events: keys are bound again here, on the thread that runs them
+PPC_EXTERN_FUNC(__imp__sub_820E29D8);
+PPC_FUNC(sub_820E29D8) {
+    static int depth = 0;
+    if (!depth++) key_binds::ApplyPending(ctx, base);
+    __imp__sub_820E29D8(ctx, base);
+    depth--;
+}
+
 // profile loaded at Press Start
 PPC_EXTERN_FUNC(__imp__sub_820FE3B0);
 PPC_FUNC(sub_820FE3B0) {

@@ -101,6 +101,15 @@ KeyPair_FirstReturn     = 0x821C71B8  # its first icon's quad (82347838) returni
 KeyPair_SecondReturn    = 0x821C72F4  # its second's
 Input_ZeroTime          = 0x8209DCA8  # the 0.0 the console's input devices pass for an event's time
 # the player
+Client_FrameTimeReturn  = 0x820F59B8  # the client's frame (820F58F0) reading the clock (820C86A8)
+Client_Commands         = 2824        # its queue of the player's movement commands
+Client_CommandTime      = 3096        # the clock at the last one, a double
+Command_ClientReg       = 18          # registers of the command loop in 821C9100
+Command_PacketReg       = 17
+Command_FullReg         = 22          # 1 for a whole tick, 0 for the view's part of one
+Command_StepReg         = 30          # an f register
+Command_First           = 0           # the first command in a packet, and a command's header size
+Command_Header          = 4
 Player_LookScaleX       = 0x2284      # the look sensitivity the mouse divides by
 Player_LookScaleY       = 0x2288
 Player_TickFraction     = 40          # its fraction of a 30 Hz tick
@@ -172,6 +181,21 @@ at = 0x82782E9C         # the same, the other way 82782D48 runs it
 call = "ConsoleCompiled"
 regs = ["r4"]
 
+[[hook]]
+at = 0x823FC688         # the stick's look, the clock just read at r1 + 88 (frame_time.cpp)
+call = "StickTime"
+regs = ["r1", "f30"]
+
+[[hook]]
+at = 0x821C9788         # a movement command run: its part of the tick (frame_time.cpp)
+call = "CommandStep"
+regs = ["r15", "r16", "r17", "r18", "r21", "r22", "r24", "r26", "f1", "f30"]
+
+[[hook]]
+at = 0x821C991C         # and done: the player's fraction of the tick in f0
+call = "CommandDone"
+regs = ["r15", "r16", "r17", "r18", "r21", "r22", "r26", "f0"]
+
 # Title Update #1 (TU_1A581VE_0000004000000.0000000000081, in assets as the console downloads it): the whole image
 # linked again, its code moved; the fields of the player and the front end the hooks read moved with it (the same
 # reads in 823FCF68, 821570E8 and 82367F98 matched instruction by instruction)
@@ -180,6 +204,9 @@ sha1 = "e33f7f3aae10b77f7a7be5542ea09fc02636b805"
 
 [update.addresses]
 0x8237D9E4 = 0x823823DC  # BoxCubeLayout: the cube 2D's rectangle loads, other registers in the update
+0x821C9788 = 0x821CCF08  # CommandStep
+0x821C991C = 0x821CCFF0  # CommandDone
+0x823FC688 = 0x824019D8  # StickTime
 
 [update.data]
 FrontEnd_ScreenW        = 0x414
@@ -193,3 +220,11 @@ Player_AimState         = 9916
 Player_AimStart         = 9920
 Player_AimQuery         = 7272
 Extras_List             = 0x1398
+Client_Commands         = 2856
+Client_CommandTime      = 3128
+Command_ClientReg       = 15
+Command_PacketReg       = 16
+Command_FullReg         = 21
+Command_StepReg         = 1
+Command_First           = 1
+Command_Header          = 5

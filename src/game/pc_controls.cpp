@@ -231,7 +231,6 @@ PPC_FUNC(sub_82795078) {
     const PPCContext saved = ctx;
     ctx.r[3] = context + 0x14;
     __imp__sub_820C85A8(ctx, base);
-    key_binds::ApplyPending(ctx, base);
     uint32_t id = uint32_t(port);
     int32_t dx, dy;
     input::TakeMouseMotion(dx, dy);
