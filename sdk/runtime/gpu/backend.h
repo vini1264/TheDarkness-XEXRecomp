@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_set>
 
 #include "app/app.h"
 #include "gpu/shader_object.h"
@@ -15,7 +16,7 @@ namespace gpu {
 constexpr uint32_t kQuerySlots = 4096;  // occlusion query numbers wrap here
 
 inline uint32_t TitleSamples(uint64_t host, float scale) {
-    double title = scale > 1.0f ? double(host) / (double(scale) * double(scale)) : double(host);
+    double title = scale != 1.0f ? double(host) / (double(scale) * double(scale)) : double(host);
     return title + 0.5 < double(UINT32_MAX) ? uint32_t(title + 0.5) : UINT32_MAX;
 }
 
@@ -25,6 +26,30 @@ inline bool HeldResolve(uint32_t w, uint32_t h, const Rect& rect, bool depth) {
     uint32_t rh = uint32_t(rect.y2 - rect.y1);
     return LookupResolve(w, h) || (!depth && rw * 2 <= w && rh * 2 <= h);
 }
+
+inline float ResolveScale(uint32_t w, uint32_t h, const Rect& rect, bool depth, float scale) {
+    if (LookupResolve(w, h)) return 1.0f;
+    return scale > 1 && HeldResolve(w, h, rect, depth) ? 1.0f : scale;
+}
+
+// enabled stencil, or a depth compare that can fail
+inline bool DepthTested(uint32_t depth_control) {
+    return (depth_control & 1) || ((depth_control & 2) && (depth_control >> 4 & 7) != 7);
+}
+
+// under 1x only depth tested targets shrink: lookups and 2D stay whole
+class ShrunkTargets {
+public:
+    void Tested(uint64_t target) { tested_.insert(target); }
+    void Lookup(uint64_t target) { lookups_.insert(target); }
+    float Scale(uint64_t target, float scale) const {
+        return scale >= 1 || (tested_.count(target) && !lookups_.count(target)) ? scale : 1.0f;
+    }
+
+private:
+    std::unordered_set<uint64_t> tested_;
+    std::unordered_set<uint64_t> lookups_;
+};
 
 // CreateShader and Info on the title's thread, the rest on the render thread
 class Backend {

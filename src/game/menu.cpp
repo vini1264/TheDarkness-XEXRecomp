@@ -192,7 +192,7 @@ bool RuntimeSettings() {
             ImGui::EndCombo();
         }
         int percent = int(s.render_percent);
-        if (ImGui::SliderInt("Render resolution", &percent, 100, 400, "%d%%")) s.render_percent = uint32_t(percent);
+        if (ImGui::SliderInt("Render resolution", &percent, 50, 400, "%d%%")) s.render_percent = uint32_t(percent);
         changed |= ImGui::IsItemDeactivatedAfterEdit();
         static const uint32_t kMsaa[] = {0, 2, 4, 8};
         static const char* const kMsaaNames[] = {"Off", "2x", "4x", "8x"};

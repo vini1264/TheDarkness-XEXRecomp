@@ -67,7 +67,7 @@ std::vector<app::Mode> ResolutionChoices() {
 }
 constexpr uint32_t kCaps[] = {30, 60, 120, 144, app::kFpsCapRefresh, app::kFpsCapVrr, 0};
 constexpr const char* kCapNames[] = {"30", "60", "120", "144", "Monitor rate", "VRR (G-Sync)", "Unlimited"};
-constexpr uint32_t kPercents[] = {100, 150, 200, 250, 300, 400};  // under 100 = the game's own size
+constexpr uint32_t kPercents[] = {50, 75, 100, 150, 200, 250, 300, 400};
 constexpr uint32_t kMsaa[] = {0, 2, 4, 8};
 constexpr uint32_t kAniso[] = {0, 2, 4, 8, 16};
 constexpr uint32_t kFovs[] = {0, 50, 55, 60, 65, 75, 80, 85, 90, 95, 100, 105, 110};
@@ -141,7 +141,7 @@ const Item kGraphics[] = {
          if (gpu::Supported(app::Renderer(i))) S().renderer = app::Renderer(i);
      },
      [](int i) -> std::string { return kRendererNames[i]; }},
-    {"RENDERSCALE", "Render resolution", 6, [] { return Nearest(kPercents, S().render_percent); },
+    {"RENDERSCALE", "Render resolution", 8, [] { return Nearest(kPercents, S().render_percent); },
      [](int i) { S().render_percent = kPercents[i]; },
      [](int i) -> std::string { return std::to_string(kPercents[i]) + "%"; }},
     {"MSAA", "MSAA", 4, [] { return IndexOf(kMsaa, S().msaa); }, [](int i) { S().msaa = kMsaa[i]; },

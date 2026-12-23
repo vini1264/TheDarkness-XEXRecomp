@@ -1,4 +1,6 @@
 #pragma once
+#include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -187,6 +189,25 @@ extern const GameInfo kGame;
 void Pace();
 void Presented();  // after Present, for the frame log
 void NoteSwap();  // title swap, for the frame log
+// GPU time since the last call, -1 when Windows doesn't tell
+double TakeGpuMs();
+// for the frame log, reset each present
+struct FrameCost {
+    std::atomic<int64_t> idle_ns{0};       // render thread without work
+    std::atomic<int64_t> gpu_wait_ns{0};   // render thread waiting for the GPU
+    std::atomic<int64_t> game_wait_ns{0};  // title waiting for the render thread
+    std::atomic<uint32_t> draws{0};
+};
+inline FrameCost g_cost;
+class CostTimer {
+public:
+    explicit CostTimer(std::atomic<int64_t>& to) : to_(to) {}
+    ~CostTimer() { to_ += std::chrono::nanoseconds(std::chrono::steady_clock::now() - from_).count(); }
+
+private:
+    std::atomic<int64_t>& to_;
+    std::chrono::steady_clock::time_point from_ = std::chrono::steady_clock::now();
+};
 // focus pause
 void WaitWhileUnfocused();
 

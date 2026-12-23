@@ -457,15 +457,15 @@ private:
     void Reserve(Ring& ring, uint32_t size);
     void Unmap();
 
-    Target* EnsureTarget(const Edram& sf, bool depth, uint32_t width, uint32_t height);
+    Target* EnsureTarget(const Edram& sf, bool depth, uint32_t width, uint32_t height, bool title = false);
     // capped to the largest texture edge
     float EdgeScale(float scale, uint32_t w, uint32_t h) const {
         return std::min(scale, float(max_size_) / float(std::max(w, h)));
     }
     void MakeTargetViews(Target& t);
     void DropTargets();
-    Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
-    Target* DepthTarget(const State& s, uint32_t height);
+    Target* ColorTarget(const State& s, uint32_t i, uint32_t height, bool tested = false);
+    Target* DepthTarget(const State& s, uint32_t height, bool title = false);
     uint32_t SpanTiles(const Target& t) const;
     void ClearTarget(Target& t, uint32_t flags, const float color[4], float z, uint8_t stencil, const RECT* rect);
     void ClearDepthRect(Target& t, uint32_t flags, float z, uint8_t stencil, const RECT& rect);
@@ -596,6 +596,14 @@ private:
     ComPtr<ID3D11ShaderResourceView> vertices_view_;
 
     std::unordered_map<uint64_t, Target> targets_;
+    ShrunkTargets shrunk_;
+    float drawn_scale_ = 1;  // of the last draw's targets
+    // a shrunk scene is stretched back smoothly
+    bool Stretched(const xenos::TextureFetch& t) const {
+        if (scale_ >= 1) return false;
+        auto r = resolved_.find(ResolvedKey(t.base, 0));
+        return r != resolved_.end() && r->second.scale < 1 && r->second.format != DXGI_FORMAT_R32_FLOAT;
+    }
     // held until the target is next used
     struct SpanClear {
         uint32_t flags = 0;
@@ -866,6 +874,7 @@ void D3D11Backend::CreateFrames() {
 
 void D3D11Backend::WaitFrame(uint32_t f) {
     if (!frame_issued_[f]) return;
+    app::CostTimer timer(app::g_cost.gpu_wait_ns);
     while (ctx_->GetData(frame_done_[f].Get(), nullptr, 0, 0) == S_FALSE) std::this_thread::yield();
     frame_issued_[f] = false;
 }
@@ -912,11 +921,13 @@ void D3D11Backend::Unmap() {
 }
 
 
-Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, uint32_t height) {
+Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, uint32_t height, bool title) {
     if (width == 0) return nullptr;
-    uint64_t map_key = TargetMapKey(sf.base, sf.format, sf.samples, depth, width, 0);
+    uint64_t map_key = TargetMapKey(sf.base, sf.format, sf.samples, depth, width, title);
     Target& t = targets_[map_key];
-    if (t.tex && t.height >= height) return &t;
+    float want = title ? 1.0f : depth ? scale_ : shrunk_.Scale(map_key, scale_);
+    float scale = EdgeScale(want, width, std::max(height, t.height));
+    if (t.tex && t.height >= height && t.scale == scale) return &t;
     Target old = std::move(t);
     t = {};
     t.depth = depth;
@@ -924,7 +935,7 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     t.samples = HostSamples(sf.samples);
     t.width = width;
     t.height = std::max(height, old.height);
-    t.scale = EdgeScale(scale_, t.width, t.height);
+    t.scale = scale;
     t.fmt = depth ? kDepthFormat : ColorFormat(sf.format);
     t.w = uint32_t(std::ceil(t.width * t.scale));
     t.h = uint32_t(std::ceil(t.height * t.scale));
@@ -1004,16 +1015,17 @@ void D3D11Backend::DropTargets() {
     Unbind();
 }
 
-Target* D3D11Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
+Target* D3D11Backend::ColorTarget(const State& s, uint32_t i, uint32_t height, bool tested) {
     uint32_t info = ColorInfo(s, i);
     Edram sf{Bits(info, 0, 12), EdramColorFormat(Bits(info, 16, 4)), SurfaceSamples(s), SurfacePitch(s)};
+    if (tested && scale_ < 1) shrunk_.Tested(TargetMapKey(sf.base, sf.format, sf.samples, false, TargetWidth(s), 0));
     return EnsureTarget(sf, false, TargetWidth(s), height);
 }
 
-Target* D3D11Backend::DepthTarget(const State& s, uint32_t height) {
+Target* D3D11Backend::DepthTarget(const State& s, uint32_t height, bool title) {
     uint32_t info = s.Reg(kRbDepthInfo);
     Edram sf{Bits(info, 0, 12), Bits(info, 16, 1), SurfaceSamples(s), SurfacePitch(s)};
-    return EnsureTarget(sf, true, TargetWidth(s), height);
+    return EnsureTarget(sf, true, TargetWidth(s), height, title);
 }
 
 // EDRAM tiles: 80x16 32-bit samples, 40x16 64-bit
@@ -1535,6 +1547,7 @@ ID3D11SamplerState* D3D11Backend::Sampler(const TextureBinding& b, const uint32_
     uint32_t mag = b.mag != kFilterFromFetch ? b.mag : t.mag_filter;
     uint32_t min = b.min != kFilterFromFetch ? b.min : t.min_filter;
     uint32_t mip = b.mip != kFilterFromFetch ? b.mip : t.mip_filter;
+    if (Stretched(t)) min = mag = 1;
     // linear mipped only: depth maps and resolves keep theirs
     bool mipped = t.mip_base && t.mip_max && mip != 2;
     // 0 off, else 2-16
@@ -1689,9 +1702,10 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
     ID3D11RenderTargetView* rtv[4] = {};
     uint32_t count = 0;
     b = {TargetWidth(s), height, scale_};
+    bool tested = DepthTested(s.Reg(kRbDepthControl));
     for (uint32_t i = 0; i < 4; i++) {
         if (!(ps.exports >> i & 1) || !Bits(s.Reg(kRbColorMask), 4 * i, 4)) continue;
-        Target* t = ColorTarget(s, i, height);
+        Target* t = ColorTarget(s, i, height, tested);
         if (!t) continue;
         ApplySpanClear(*t);
         if (!b.rt) b.rt = t;
@@ -1701,12 +1715,13 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
     }
     Target* ds = nullptr;
     if (Bits(s.Reg(kRbDepthControl), 0, 3)) {
-        ds = DepthTarget(s, height);
+        ds = DepthTarget(s, height, scale_ < 1 && b.rt && b.rt->scale == 1);
         if (ds) ApplySpanClear(*ds);
     }
     if (!count && !ds) return false;
     b.ds = ds;
     b.scale = b.rt ? b.rt->scale : ds->scale;
+    drawn_scale_ = b.scale;
     ID3D11DepthStencilView* dsv = ds ? ds->dsv.Get() : nullptr;
     bool views = Latch(binds_.rtv, rtv);
     if (Latch(binds_.dsv, dsv) || views) ctx_->OMSetRenderTargets(4, rtv, dsv);
@@ -2093,7 +2108,11 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
-        float scale = HeldResolve(w, h, r.rect, src->depth) ? 1.0f : src->scale;
+        if (!src->depth && LookupResolve(w, h)) {
+            const Edram& sf = src->surface;
+            shrunk_.Lookup(TargetMapKey(sf.base, sf.format, sf.samples, false, src->width, 0));
+        }
+        float scale = ResolveScale(w, h, r.rect, src->depth, src->scale);
         Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, scale, r.dst_faces);
         dst.copied = -1;
         if (dst.tex) CopyResolve(*src, dst, r);
@@ -2127,7 +2146,7 @@ Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
     if (Fits(dst, format, w, h, faces, scale)) return dst;
     for (auto it = spare_resolved_.find(key); it != spare_resolved_.end() && it->first == key;) {
         auto next = std::next(it);
-        if (it->second.scale != scale) {
+        if (it->second.scale != scale && it->second.scale != scale_ && it->second.scale != 1) {
             DropSpare(it);
         } else if (Fits(it->second, format, w, h, faces, scale)) {
             std::swap(dst, it->second);
@@ -2567,7 +2586,7 @@ void D3D11Backend::EndQuery(uint32_t q) {
     q %= kQuerySlots;
     if (!open_[q]) return;
     open_[q] = 0;
-    query_scales_[q] = scale_;
+    query_scales_[q] = drawn_scale_;
     ctx_->End(queries_[q].Get());
 }
 

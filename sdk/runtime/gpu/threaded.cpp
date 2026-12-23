@@ -416,6 +416,7 @@ public:
         {
             std::unique_lock lock(queue_lock_);
             queued_presents_++;
+            app::CostTimer timer(app::g_cost.game_wait_ns);
             presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
         }
         if (inner_->Lost()) {
@@ -784,9 +785,12 @@ private:
         uint32_t samples = 0;
         bool done = inner_->QueryResult(c.query, samples);
         auto until = std::chrono::steady_clock::now() + kLateWait;
-        while (!done && c.wait && std::chrono::steady_clock::now() < until) {
-            std::this_thread::yield();
-            done = inner_->QueryResult(c.query, samples);
+        if (!done && c.wait) {
+            app::CostTimer timer(app::g_cost.gpu_wait_ns);
+            while (!done && std::chrono::steady_clock::now() < until) {
+                std::this_thread::yield();
+                done = inner_->QueryResult(c.query, samples);
+            }
         }
         uint32_t slot = c.query % kQuerySlots;
         std::lock_guard lock(queue_lock_);
@@ -805,11 +809,15 @@ private:
             {
                 std::unique_lock lock(queue_lock_);
                 Retire(batch);
-                ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    app::CostTimer timer(app::g_cost.idle_ns);
+                    ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                }
                 if (queue_.empty()) return;
                 Take(batch, gather);
             }
             for (std::unique_ptr<Command>& c : batch) {
+                if (c->op == Op::Draw) app::g_cost.draws.fetch_add(1, std::memory_order_relaxed);
                 if (c->op == Op::Draw && gather && kept_count_ < kBatchDraws) {
                     if (c->banks) ran_banks_.Apply(*c, state_);
                     c->draw.fences = fences_.load(std::memory_order_acquire);

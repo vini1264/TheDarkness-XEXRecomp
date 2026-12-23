@@ -370,8 +370,10 @@ float RenderScale(uint32_t guest_height) {
     float h = CachedOutput().height * (Get().render_percent / 100.0f);
     if (!guest_height) return 1.0f;
     float scale = h / guest_height;
-    // whole numbers, never under 1: fractional scales broke lookup textures
-    return std::max(1.0f, std::floor(scale + 0.01f));
+    // whole numbers over 1: fractional scales broke lookup textures
+    if (scale >= 0.99f || Get().render_percent >= 100) return std::max(1.0f, std::floor(scale + 0.01f));
+    // 1/80 steps keep 1280x720 whole
+    return std::floor(std::max(scale, 0.25f) * 80) / 80;
 }
 
 uint32_t ResolveLanguage(uint32_t setting) {

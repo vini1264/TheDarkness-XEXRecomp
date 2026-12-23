@@ -255,14 +255,16 @@ void Presented() {
     if (!Get().frame_log) return;
     static std::mutex lock;
     static std::string rows;
-    static Clock::time_point start, prev;
+    static Clock::time_point start, prev, ended;
+    static Renderer renderer = Get().renderer;
     static bool opened = [] {
         FILE* f = _wfopen((ExeDir() / "logs" / "frametimes.csv").c_str(), L"w");
         if (!f) return false;
         std::fprintf(f, "# refresh %u, fps_cap %u, vsync %d, %s\n", RefreshRate(), Get().fps_cap, Get().vsync,
                      RendererName(Get().renderer));
-        std::fprintf(f, "time_ms,frame_ms,pace_ms,present_ms,game_ms\n");
+        std::fprintf(f, "time_ms,frame_ms,pace_ms,present_ms,game_ms,render_ms,gpu_wait_ms,gpu_ms,game_wait_ms,draws\n");
         start = prev = g_pace_out;
+        ended = g_pace_in;
         // disk writes off the render thread: a flush here stalled frames
         std::thread([f] {
             std::string out;
@@ -280,12 +282,20 @@ void Presented() {
         return true;
     }();
     if (!opened) return;
-    char row[96];
-    int n = std::snprintf(row, sizeof(row), "%.3f,%.3f,%.3f,%.3f,%.3f\n", Ms(g_pace_out - start),
-                          Ms(g_pace_out - prev), Ms(g_pace_out - g_pace_in), Ms(Clock::now() - g_pace_out),
-                          g_swap_ns.load() / 1e6);
+    auto now = Clock::now();
+    double idle = g_cost.idle_ns.exchange(0) / 1e6;
+    double gpu_wait = g_cost.gpu_wait_ns.exchange(0) / 1e6;
+    double render = std::max(Ms(g_pace_in - ended) - idle - gpu_wait, 0.0);
+    char row[192];
+    int n = std::snprintf(row, sizeof(row), "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%u\n", Ms(g_pace_out - start),
+                          Ms(g_pace_out - prev), Ms(g_pace_out - g_pace_in), Ms(now - g_pace_out),
+                          g_swap_ns.load() / 1e6, render, gpu_wait, TakeGpuMs(),
+                          g_cost.game_wait_ns.exchange(0) / 1e6, g_cost.draws.exchange(0));
     prev = g_pace_out;
+    ended = now;
     std::lock_guard guard(lock);
+    if (std::exchange(renderer, Get().renderer) != Get().renderer)
+        rows.append("# ").append(RendererName(renderer)).append("\n");
     rows.append(row, size_t(n));
 }
 
