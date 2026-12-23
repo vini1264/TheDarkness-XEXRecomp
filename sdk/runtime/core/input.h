@@ -6,6 +6,7 @@ namespace input {
 // XINPUT_GAMEPAD report, triggers 0-255, sticks y up
 struct Pad {
     bool connected = false;
+    bool playstation = false;
     uint16_t buttons = 0;
     uint8_t left_trigger = 0;
     uint8_t right_trigger = 0;

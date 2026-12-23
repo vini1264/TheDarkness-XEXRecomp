@@ -53,6 +53,11 @@ void UpdatePads() {
     }
 }
 
+bool PlayStation(SDL_Gamepad* pad) {
+    SDL_GamepadType type = SDL_GetGamepadType(pad);
+    return type == SDL_GAMEPAD_TYPE_PS3 || type == SDL_GAMEPAD_TYPE_PS4 || type == SDL_GAMEPAD_TYPE_PS5;
+}
+
 SDL_Gamepad* PadOn(int port) {
     int slot = port >= 0 && port < app::kPorts ? app::Get().players[port].pad : -1;
     return slot >= 0 ? g_pads[slot] : nullptr;
@@ -60,6 +65,7 @@ SDL_Gamepad* PadOn(int port) {
 
 Pad Read(SDL_Gamepad* pad) {
     Pad p;
+    p.playstation = PlayStation(pad);
     p.connected = true;
     constexpr std::pair<SDL_GamepadButton, uint16_t> kButtons[] = {
         {SDL_GAMEPAD_BUTTON_DPAD_UP, kDpadUp},

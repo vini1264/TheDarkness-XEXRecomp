@@ -14,6 +14,7 @@ extern bool fps_counter;
 extern bool skip_intro;
 extern uint32_t mouse_sensitivity;  // hundredths of 0.022 degrees per count
 extern uint32_t aspect_ratio;  // 0 auto, 1 16:9, 2 16:10, 3 21:9
+extern uint32_t button_icons;  // 0 auto, 1 Xbox, 2 PlayStation
 
 }  // namespace options
 
@@ -86,6 +87,7 @@ bool Keyboard();  // last input was keyboard or mouse
 void NoteKeyboard();
 void NotePad(const input::Pad& pad);
 bool TakeTextsStale();
+extern thread_local bool g_binding;  // the game is writing a binding's texts
 void Start();
 void BindingRead(PPCContext& ctx, uint8_t* base, const std::string& name, uint32_t table, uint16_t key);
 

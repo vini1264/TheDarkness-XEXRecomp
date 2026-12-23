@@ -266,7 +266,9 @@ PPC_FUNC(sub_820E7CA0) {
     std::string name = key_binds::Text(base, uint32_t(ctx.r[4]));
     uint32_t registry = uint32_t(ctx.r[5]);
     uint32_t table = uint32_t(ctx.r[6]);
+    key_glyphs::g_binding = true;
     __imp__sub_820E7CA0(ctx, base);
+    key_glyphs::g_binding = false;
     const uint64_t result = ctx.r[3];
     key_glyphs::BindingRead(ctx, base, name, table, uint16_t(result));
     ctx.r[3] = result;

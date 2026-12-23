@@ -16,9 +16,17 @@
 #include "core/input.h"
 #include "core/log.h"
 #include "cpu/dispatch.h"
+#include "game/guest_registry.h"
 #include "xdk/hle.h"
 
+namespace options {
+uint32_t button_icons = 0;
+}
+
 namespace key_glyphs {
+
+thread_local bool g_binding = false;
+
 namespace {
 
 constexpr uint32_t kSlots = 0x200;  // incl. extended
@@ -28,6 +36,9 @@ enum Align : uint8_t { kLabelAfter, kGrowRight, kGrowLeft };
 
 std::atomic<bool> g_kbm{true};
 std::atomic<bool> g_texts_stale{false};
+std::atomic<bool> g_ps_pad{false};    // last controller used
+std::atomic<bool> g_ps_texts{false};  // style the texts were written in
+std::atomic<bool> g_ps_layout{false};  // style the controller screen was built in
 uint32_t g_block = 0;
 
 uint16_t g_next = 0;  // key whose name the texture lookup just took
@@ -85,6 +96,29 @@ bool g_drawing = false;
 std::unordered_map<std::string, uint16_t> g_scans;
 
 bool IsKey(uint16_t key) { return key && (key < 0x80 || (key >= 0xC0 && key < 0x200 && key != 0xFA && key != 0xFB)); }
+bool PlayStation() { return options::button_icons == 2 || (options::button_icons == 0 && g_ps_pad); }
+
+// the PS3 version's icons, left in the 360's GUI.xtc
+constexpr std::pair<const char*, const char*> kIcons[] = {
+    {"GUI_Button_A", "GUI_Button_PS3_1"},          {"GUI_Button_B", "GUI_Button_PS3_2"},
+    {"GUI_Button_X", "GUI_Button_PS3_3"},          {"GUI_Button_Y", "GUI_Button_PS3_4"},
+    {"GUI_Button_Back", "GUI_Button_PS3_Select"},  {"GUI_Button_Start", "GUI_Button_PS3_Start"},
+    {"GUI_Button_LB", "GUI_Button_PS3_LB"},        {"GUI_Button_RB", "GUI_Button_PS3_RB"},
+    {"GUI_Button_LT", "GUI_Button_PS3_LT"},        {"GUI_Button_RT", "GUI_Button_PS3_RT"},
+    {"GUI_Button_LC", "GUI_Button_PS3_LC"},        {"GUI_Button_RC", "GUI_Button_PS3_RC"},
+    {"GUI_Button_L", "GUI_Button_PS3_L"},          {"GUI_Button_R", "GUI_Button_PS3_R"},
+    {"GUI_Button_L_LR", "GUI_Button_PS3_L_LR"},    {"GUI_Button_R_LR", "GUI_Button_PS3_R_LR"},
+    {"GUI_Button_L_UD", "GUI_Button_PS3_L_UD"},    {"GUI_Button_R_UD", "GUI_Button_PS3_R_UD"},
+    {"GUI_Button_DUp", "GUI_Button_PS3_DUp"},      {"GUI_Button_DDown", "GUI_Button_PS3_DDown"},
+    {"GUI_Button_DLeft", "GUI_Button_PS3_DLeft"},  {"GUI_Button_DRight", "GUI_Button_PS3_DRight"},
+    {"GUI_Button_DUD", "GUI_Button_PS3_DUD"},      {"GUI_Button_DRL", "GUI_Button_PS3_DRL"},
+    {"GUI_Button_360_C", "GUI_Button_PS3_C"},      {"GUI_Button_360_S", "GUI_Button_PS3_S"},
+    {"GUI_Button_360_SLR", "GUI_Button_PS3_SLR"},  {"GUI_Button_360_SUD", "GUI_Button_PS3_SUD"},
+    {"GUI_Button_B_32", "GUI_Button_PS3_2"},       {"GUI_Controller_360", "GUI_Controller_PS3"},
+};
+constexpr uint32_t kIconSize = 32;
+constexpr uint32_t kController = uint32_t(std::size(kIcons)) - 1;
+
 bool IsPad(uint16_t key) { return key >= 0x80 && key < 0xC0; }
 
 float F32(uint32_t a) {
@@ -175,6 +209,28 @@ uint32_t Block(PPCContext& ctx, uint8_t* base) {
     return g_block = block;
 }
 
+// guest address of the PS3 icon's name, 0 for other textures
+uint32_t PsIcon(PPCContext& ctx, uint8_t* base, uint32_t name) {
+    const char* text = reinterpret_cast<const char*>(base + name);
+    if (_strnicmp(text, "GUI_", 4)) return 0;
+    uint32_t i = 0;
+    while (i < std::size(kIcons) && _stricmp(text, kIcons[i].first)) i++;
+    if (i == std::size(kIcons)) return 0;
+    if (!(i == kController ? g_ps_layout.load() : PlayStation())) return 0;
+    static const uint32_t names = [&] {
+        Guest g(ctx, base);
+        g.ctx.r[3] = kernel::R32(SYM_Engine_Allocator);
+        g.ctx.r[4] = std::size(kIcons) * kIconSize;
+        g.ctx.r[5] = 16;
+        g.Call(SYM_Engine_Alloc);
+        uint32_t block = uint32_t(g.ctx.r[3]);
+        for (uint32_t n = 0; block && n < std::size(kIcons); n++)
+            std::strcpy(reinterpret_cast<char*>(base + block + n * kIconSize), kIcons[n].second);
+        return block;
+    }();
+    return names ? names + i * kIconSize : 0;
+}
+
 uint16_t SlotKey(uint32_t name, uint8_t* align) {
     if (!g_block || name < g_block || name >= g_block + kBlocks * kSlots * kSlotSize) return 0;
     uint32_t slot = (name - g_block) / kSlotSize;
@@ -192,6 +248,14 @@ std::string KeyboardTwin(std::string name) {
     return name;
 }
 
+// darkling wheel: its bindings hold keyboard keys, the controller uses A B X Y
+uint16_t WheelButton(const std::string& name) {
+    static const char* const kNames[] = {"GUNNER", "KAMIKAZE", "BERSERKER", "LIGHTKILLER"};
+    for (uint16_t i = 0; i < 4; i++)
+        if (name == kNames[i]) return 0xA0 + i;
+    return 0;
+}
+
 uint16_t ScanOf(const std::string& name) {
     auto it = g_scans.find(name);
     return it == g_scans.end() ? 0 : it->second;
@@ -205,6 +269,39 @@ uint16_t MenuKey(const char* name) {
     }
     if (!std::strcmp(name, "GUI_Button_B") || !std::strcmp(name, "GUI_Button_B_32")) return 0x01;
     return 0;
+}
+
+std::string PsText(std::string text) {
+    static constexpr char kXbox[] = "LCONTROLLER_XBOX_";
+    for (size_t at = 0; (at = text.find(kXbox, at)) != std::string::npos;) text.replace(at, sizeof(kXbox) - 1, "LCONTROLLER_PS3_");
+    return text;
+}
+
+// left stick and D-pad labels trade places on the PS3's controller
+std::string PsLabel(const std::string& value) {
+    int x = 0, y = 0, used = 0;
+    if (std::sscanf(value.c_str(), "%d,%d,%n", &x, &y, &used) != 2 || !used) return value;
+    // Select is as wide as Start, Back is square
+    size_t back = value.find("GUI_Button_Back,1,-10");
+    if (back != std::string::npos) return value.substr(0, back) + "GUI_Button_Back,1,0,0,44,22";
+    std::string rest = value.substr(used);
+    static int down = 54;  // some layouts have a third row, at 238
+    if (x == 140) {
+        static int above = 0;
+        if (y == 238 || (y == 265 && above != 238)) down = 319 - y;
+        above = y;
+        x = 260;
+        y += down;
+    } else if ((x == 260 || x == 215) && y > 300) {
+        // 215: the label grows right, now it grows left as at 260
+        size_t place = rest.find(",0,33,0,");
+        if (x == 215 && place != std::string::npos) rest.replace(place, 8, ",1,0,0,");
+        y += x == 215 ? -49 : -54;
+        x = 140;
+    } else {
+        return value;
+    }
+    return std::to_string(x) + "," + std::to_string(y) + "," + rest;
 }
 
 const char* PadCategory(uint16_t key) {
@@ -225,6 +322,7 @@ void WriteTexts(PPCContext& ctx, uint8_t* base, uint32_t table, const std::strin
             char pad[32];
             std::snprintf(pad, sizeof(pad), "\xA7LCONTROLLER_XBOX_%.2x", key - 0xA0);
             value = std::string(PadCategory(key)) + (i == 3 ? "_A" : kForms[i]) + "\xA7p0" + pad + "\xA7pq";
+            if (PlayStation()) value = PsText(value);
         } else {
             // "Press E"; holding uses the controller's wording
             const char* category = i < 3 ? "\xA7LCONTROLLER_PC_BUTTON" : "\xA7LCONTROLLER_PS3_BUTTON_3";
@@ -308,10 +406,15 @@ void NotePad(const input::Pad& pad) {
     if (!pad.connected) return;
     bool used = pad.buttons || pad.left_trigger > 60 || pad.right_trigger > 60 || std::abs(pad.lx) > 16000 ||
                 std::abs(pad.ly) > 16000 || std::abs(pad.rx) > 16000 || std::abs(pad.ry) > 16000;
-    if (used) Note(false);
+    if (!used) return;
+    g_ps_pad = pad.playstation;
+    Note(false);
 }
 
-bool TakeTextsStale() { return g_texts_stale.exchange(false); }
+bool TakeTextsStale() {
+    bool ps = PlayStation(), restyled = g_ps_texts.exchange(ps) != ps;
+    return g_texts_stale.exchange(false) || restyled;
+}
 
 void Start() { g_kbm = input::KeyboardPort() >= 0 && !input::AnyConnected(); }
 
@@ -322,6 +425,8 @@ void BindingRead(PPCContext& ctx, uint8_t* base, const std::string& name, uint32
     if (g_kbm) {
         uint16_t own = ScanOf(KeyboardTwin(name));
         if (IsKey(own)) WriteTexts(ctx, base, table, name, own);
+    } else if (uint16_t button = WheelButton(name)) {
+        WriteTexts(ctx, base, table, name, button);
     } else if (!name.empty() && name.back() == '2') {
         std::string twin = name.substr(0, name.size() - 1);
         if (IsPad(key) && IsKey(ScanOf(twin))) WriteTexts(ctx, base, table, twin, key);
@@ -338,16 +443,10 @@ PPC_FUNC(sub_82311100) {
     __imp__sub_82311100(ctx, base);
     const char* action = reinterpret_cast<const char*>(base + out + 4);
     if (!key_glyphs::g_kbm) {
-        // wheel bindings hold keyboard keys: map them to A B X Y icons
-        static const std::pair<const char*, uint32_t> kFace[] = {
-            {"ACTION_GUNNER", 0xA0}, {"ACTION_KAMIKAZE", 0xA1}, {"ACTION_BERSERKER", 0xA2}, {"ACTION_LIGHTKILLER", 0xA3}};
-        if (ctx.r[3]) return;
-        for (const auto& [name, button] : kFace)
-            if (!std::strcmp(action, name)) {
-                ctx.r[3] = button - 0x80;
-                sub_82310F50(ctx, base);
-                break;
-            }
+        uint16_t button = std::strncmp(action, "ACTION_", 7) ? 0 : key_glyphs::WheelButton(action + 7);
+        if (ctx.r[3] || !button) return;
+        ctx.r[3] = button - 0x80;
+        sub_82310F50(ctx, base);
         return;
     }
     if (std::strncmp(action, "ACTION_", 7)) return;
@@ -376,6 +475,8 @@ PPC_FUNC(sub_8277CBD0) {
         uint16_t reload = key_glyphs::ScanOf("RELOAD");
         key = key_glyphs::IsKey(reload) ? reload : 0x13;
     }
+    if (!key && ctx.r[4])
+        if (uint32_t icon = key_glyphs::PsIcon(ctx, base, uint32_t(ctx.r[4]))) ctx.r[4] = icon;
     __imp__sub_8277CBD0(ctx, base);
     key_glyphs::g_next = key;
     key_glyphs::g_next_align = align;
@@ -416,6 +517,46 @@ PPC_FUNC(sub_82347838) {
     }
     uint32_t clip = uint32_t(ctx.r[4]), rect = uint32_t(ctx.r[5]), colour = uint32_t(ctx.r[6]);
     key_glyphs::DrawKey(ctx, base, painter, clip, rect, colour, key, align, uint32_t(ctx.lr));
+}
+
+// (table, name, string) with the string freed: a binding's texts, written with the Xbox button names
+PPC_EXTERN_FUNC(__imp__sub_8275D418);
+PPC_FUNC(sub_8275D418) {
+    if (key_glyphs::g_binding && key_glyphs::PlayStation()) {
+        uint32_t string = uint32_t(ctx.r[5]);
+        std::string text = guest_reg::Text(base, string), ps = key_glyphs::PsText(text);
+        if (ps != text) {
+            guest_reg::Guest g(ctx, base);
+            g.Call(SYM_String_Destroy, string);
+            g.Call(SYM_String_Make, string, g.Str(ps.c_str()));
+        }
+    }
+    __imp__sub_8275D418(ctx, base);
+}
+
+// the controller screen's attributes: (window, , name, value)
+PPC_EXTERN_FUNC(__imp__sub_823B1AB0);
+PPC_FUNC(sub_823B1AB0) {
+    std::string name = guest_reg::Text(base, uint32_t(ctx.r[5]));
+    if (name == "BUTTON" || name == "MP_BUTTON") {
+        key_glyphs::g_ps_layout = key_glyphs::PlayStation();
+        std::string value = guest_reg::Text(base, uint32_t(ctx.r[6]));
+        std::string label = key_glyphs::g_ps_layout ? key_glyphs::PsLabel(value) : value;
+        if (label != value) {
+            const uint64_t r3 = ctx.r[3], r4 = ctx.r[4], r5 = ctx.r[5];
+            guest_reg::Guest g(ctx, base);
+            uint32_t holder = uint32_t(g.ctx.r[1]) + 0x80;
+            g.Call(SYM_String_Make, holder, g.Str(label.c_str()));
+            ctx.r[3] = r3;
+            ctx.r[4] = r4;
+            ctx.r[5] = r5;
+            ctx.r[6] = holder;
+            __imp__sub_823B1AB0(ctx, base);
+            g.Call(SYM_String_Destroy, holder);
+            return;
+        }
+    }
+    __imp__sub_823B1AB0(ctx, base);
 }
 
 // text calls: remember font and arguments

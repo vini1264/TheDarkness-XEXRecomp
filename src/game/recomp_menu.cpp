@@ -74,6 +74,7 @@ constexpr uint32_t kFovs[] = {0, 50, 55, 60, 65, 75, 80, 85, 90, 95, 100, 105, 1
 constexpr uint32_t kSens[] = {10, 25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500, 750, 1000};
 constexpr const char* kModeNames[] = {"Fullscreen", "Borderless", "Windowed"};
 constexpr const char* kAspectNames[] = {"Auto", "16:9", "16:10", "21:9"};
+constexpr const char* kIconNames[] = {"Auto", "Xbox", "PlayStation"};
 constexpr const char* kRendererNames[] = {"Direct3D 11", "Direct3D 12", "Vulkan"};
 constexpr const char* kOutputNames[] = {"Automatic", "Stereo", "Surround", "Mono"};
 constexpr uint32_t kOutputs[] = {audio::kOutputAuto, audio::kOutputStereo, audio::kOutputSurround, audio::kOutputMono};
@@ -166,7 +167,7 @@ const Item kGame[] = {
          return S().language ? -1 : 0;
      },
      [](int i) { S().language = i ? app::Languages()[i - 1].id : 0; },
-     [](int i) -> std::string { return i ? app::Languages()[i - 1].name : "Windows"; },
+     [](int i) -> std::string { return i ? app::Languages()[i - 1].name : "System"; },
      [] { return int(app::Languages().size()) + 1; }},
     {"MOUSESENS", "Mouse sensitivity", 14, [] { return Nearest(kSens, options::mouse_sensitivity); },
      [](int i) { options::mouse_sensitivity = kSens[i]; },
@@ -175,6 +176,8 @@ const Item kGame[] = {
          std::snprintf(s, sizeof(s), "%.2f", kSens[i] / 100.0);
          return s;
      }},
+    {"BUTTONICONS", "Button icons", 3, [] { return int(std::min<uint32_t>(options::button_icons, 2)); },
+     [](int i) { options::button_icons = uint32_t(i); }, [](int i) -> std::string { return kIconNames[i]; }},
     {"SKIPINTRO", "Skip intro", 2, [] { return int(options::skip_intro); },
      [](int i) { options::skip_intro = i != 0; }, nullptr},
     {"AUDIOOUT", "Audio output", 4, [] { return IndexOf(kOutputs, S().audio_output); },

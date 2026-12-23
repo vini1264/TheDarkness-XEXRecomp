@@ -18,6 +18,7 @@ const app::GameInfo app::kGame = {
         {"fps_counter", &options::fps_counter, nullptr},
         {"mouse_sensitivity", nullptr, &options::mouse_sensitivity},
         {"aspect_ratio", nullptr, &options::aspect_ratio},
+        {"button_icons", nullptr, &options::button_icons},
     },
     .load = key_binds::Load,
     .save = nullptr,

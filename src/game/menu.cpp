@@ -319,12 +319,21 @@ void Ui(double fps) {
                                   "shooters). The game's own look inversion applies");
         }
         {
+            static const char* const kIcons[] = {"Auto", "Xbox", "PlayStation"};
+            int icons = int(std::min<uint32_t>(options::button_icons, 2));
+            if (ImGui::Combo("Button icons", &icons, kIcons, 3)) {
+                options::button_icons = uint32_t(icons);
+                changed = true;
+            }
+            ImGui::SetItemTooltip("The controller buttons shown by the game: Auto follows the controller in use");
+        }
+        {
             uint32_t& language = app::Get().language;
-            const char* shown = "Windows language";
+            const char* shown = "System language";
             for (const app::GameLanguage& l : app::Languages())
                 if (l.id == language) shown = l.name;
             if (ImGui::BeginCombo("Language", shown)) {
-                if (ImGui::Selectable("Windows language", language == 0)) {
+                if (ImGui::Selectable("System language", language == 0)) {
                     language = 0;
                     changed = true;
                 }
@@ -337,7 +346,7 @@ void Ui(double fps) {
                 ImGui::EndCombo();
             }
             ImGui::SetItemTooltip("The game's text and subtitles, from the next start. English when the game doesn't "
-                                  "have the Windows language");
+                                  "have the system language");
         }
         changed |= ImGui::Checkbox("Skip intro", &options::skip_intro);
         ImGui::SetItemTooltip("Next boot goes straight to the main menu: no legal screen, warnings or logo videos");
