@@ -28,7 +28,7 @@ The latest version of [TheDarkness-XEXRecomp](https://github.com/vini1264/TheDar
 
 ### Graphics
 - **Three renderers** - Direct3D 12, Direct3D 11 and Vulkan, switchable while the game runs.
-- **Render resolution** - Internal resolution scaling up to 400%.
+- **Render resolution** - Internal resolution scaling up to 400%, or down to 50% for slow GPUs.
 - **MSAA** - 2x, 4x and 8x.
 - **Anisotropic filtering** - Up to 16x.
 - **Field of view** - Adjustable from 50 to 110 degrees (the game's default is 70).
