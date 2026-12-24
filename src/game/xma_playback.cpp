@@ -1,4 +1,5 @@
 // XMAPlayback HLE: XMA decoder emulation
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,7 @@ constexpr uint32_t kOffsetMask = 0x03FFFFFF;
 constexpr uint32_t kPacketBits = audio::XmaDecoder::kPacketBytes * 8;
 constexpr uint32_t kBlockBytes = 256;
 constexpr uint32_t kSubframeSamples = 128;
+constexpr uint32_t kLateSamples = 192;  // FFmpeg's delay over the console's decoder
 constexpr uint32_t kLoopForever = 255;
 constexpr uint32_t kSampleRates[] = {24000, 32000, 44100, 48000};
 
@@ -37,6 +39,7 @@ struct Hardware {
     uint32_t channels = 0;
     std::vector<int16_t> pcm;
     size_t pcm_at = 0;
+    size_t late = 0;  // left to drop, or loops click where they wrap
     uint32_t offset = ~0u;  // last written read offset; a different one means a seek
     bool idle = true;
     bool enabled = false;
@@ -76,6 +79,9 @@ bool ReadPacket(uint32_t ctx, Hardware& h, uint32_t& d0) {
     if (packet < packets && input) {
         h.decoder->Packet(static_cast<const uint8_t*>(HostPtr(input + packet * audio::XmaDecoder::kPacketBytes)),
                           h.pcm);
+        size_t drop = (std::min)(h.late, h.pcm.size() - h.pcm_at);
+        h.pcm.erase(h.pcm.begin() + ptrdiff_t(h.pcm_at), h.pcm.begin() + ptrdiff_t(h.pcm_at + drop));
+        h.late -= drop;
         uint32_t loops = (d0 >> 12) & 0xFF;
         uint32_t loop_end = d4 & kOffsetMask;
         if (loops && loop_end && packet == (loop_end - 1) / kPacketBits) {
@@ -109,6 +115,7 @@ void Run(uint32_t ctx, Hardware& h) {
         h.channels = channels;
         h.pcm.clear();
         h.pcm_at = 0;
+        h.late = size_t(kLateSamples) * channels;
     }
     uint32_t blocks = (d0 >> 22) & 31;
     uint32_t output = Virtual(R32(ctx + 28));
