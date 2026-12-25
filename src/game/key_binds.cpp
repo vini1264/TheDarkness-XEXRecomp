@@ -332,6 +332,18 @@ PPC_FUNC(sub_823448D0) {
     recomp_menu::AddMenus(g, root);
 }
 
+// The game's key table has a wrong code for Mouse 5, which showed as "#244"
+PPC_EXTERN_FUNC(__imp__sub_82787A78);
+PPC_FUNC(sub_82787A78) {
+    if (uint32_t(ctx.r[4]) != 0xF4) return __imp__sub_82787A78(ctx, base);
+    const uint64_t out = ctx.r[3];
+    {
+        guest_reg::Guest g(ctx, base);
+        g.Call(SYM_String_Make, uint32_t(out), g.Str("MOUSE5"));
+    }
+    ctx.r[3] = out;
+}
+
 // Keyboard screen names for d-pad and mouse
 PPC_EXTERN_FUNC(__imp__sub_82788968);
 PPC_FUNC(sub_82788968) {
@@ -339,6 +351,11 @@ PPC_FUNC(sub_82788968) {
                                                                  {"\xA7LMENU_BINDING_DPAD_DOWN", "DARKNESS POWER DOWN"},
                                                                  {"\xA7LMENU_BINDING_DPAD_LEFT", "WEAPON LEFT"},
                                                                  {"\xA7LMENU_BINDING_DPAD_RIGHT", "WEAPON RIGHT"},
+                                                                 {"\xA7LMOUSE_BUTTON 1", "Mouse 1"},
+                                                                 {"\xA7LMOUSE_BUTTON 2", "Mouse 2"},
+                                                                 {"\xA7LMOUSE_BUTTON 3", "Mouse 3"},
+                                                                 {"\xA7LMOUSE_BUTTON 4", "Mouse 4"},
+                                                                 {"\xA7LMOUSE_BUTTON 5", "Mouse 5"},
                                                                  {"\xA7LMOUSE_BUTTON WHEELUP", "Mouse wheel up"},
                                                                  {"\xA7LMOUSE_BUTTON WHEELDOWN", "Mouse wheel down"}};
     uint32_t text = uint32_t(ctx.r[3]), out = uint32_t(ctx.r[4]), size = uint32_t(ctx.r[5]);
