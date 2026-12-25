@@ -51,6 +51,24 @@ XAM_EXPORT(0x20E, XamUserGetName) {
     return kErrorSuccess;
 }
 
+// (picture key, title out, big tile out, small tile out)
+XAM_EXPORT(0x30A, XamParseGamerTileKey) { return kErrorNotFound; }
+
+// (type, title, 64 bit tile id, user, buffer, pitch, height, ov)
+XAM_EXPORT(0x2F5, XamReadTile) { return Complete(a[7], kErrorNotFound); }
+
+// (XUID): the console's number for the United States
+XAM_EXPORT(0x218, XamUserGetOnlineCountryFromXUID) { return 103; }
+
+// (XUID): no Live membership
+XAM_EXPORT(0x217, XamUserGetMembershipTierFromXUID) { return 0; }
+
+// (user, device type, id out): USB devices on the controller
+XAM_EXPORT(0x208, XamUserGetDeviceContext) {
+    if (a[2]) W32(a[2], 0);
+    return kDeviceNotConnected;
+}
+
 XAM_EXPORT(0x212, XamUserCheckPrivilege) {
     if (!SignedIn(a[0])) return kErrorNoSuchUser;
     W32(a[2], 1);

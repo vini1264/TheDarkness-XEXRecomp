@@ -99,6 +99,16 @@ KERNEL_EXPORT(0x126, RtlFillMemoryUlong) {
     return 0;
 }
 
+// (crc so far, data, length): the CRC-32 of zip files
+KERNEL_EXPORT(0x27B, RtlComputeCrc32) {
+    uint32_t crc = ~a[0];
+    for (uint32_t i = 0; i < a[2]; i++) {
+        crc ^= R8(a[1] + i);
+        for (int bit = 0; bit < 8; bit++) crc = crc & 1 ? crc >> 1 ^ 0xEDB88320 : crc >> 1;
+    }
+    return ~crc;
+}
+
 // wide characters are big endian
 
 KERNEL_EXPORT(0x12C, RtlInitAnsiString) {
@@ -121,6 +131,23 @@ KERNEL_EXPORT(0x12D, RtlInitUnicodeString) {
     W16(d + 2, uint16_t(s ? n * 2 + 2 : 0));
     W32(d + 4, s);
     return 0;
+}
+
+KERNEL_EXPORT(0x149, RtlUpperChar) { return uint8_t(std::toupper(uint8_t(a[0]))); }
+
+// (text, length, text, length, ignore case): below, at or above 0
+KERNEL_EXPORT(0x11D, RtlCompareStringN) {
+    bool ignore_case = a[4] & 0xFF;
+    for (uint32_t i = 0; i < std::min(a[1], a[3]); i++) {
+        int x = R8(a[0] + i);
+        int y = R8(a[2] + i);
+        if (ignore_case) {
+            x = std::toupper(x);
+            y = std::toupper(y);
+        }
+        if (x != y) return uint32_t(x - y);
+    }
+    return a[1] - a[3];
 }
 
 KERNEL_EXPORT(0x127, RtlFreeAnsiString) {
@@ -379,18 +406,35 @@ void WriteWide(uint32_t dst, const std::string& s, size_t count) {
 
 }  // namespace
 
+std::string FormatGuest(PPCContext& ctx, uint32_t first) {
+    return Format(ReadCString(Args{ctx}[first]), GuestArgs(ctx, first + 1), false);
+}
+
 KERNEL_EXPORT(0x13B, sprintf) {
     std::string s = Format(ReadCString(a[1]), GuestArgs(ctx, 2), false);
     std::memcpy(HostPtr(a[0]), s.c_str(), s.size() + 1);
     return s.size();
 }
 
-KERNEL_EXPORT(0x14D, _vsnprintf) {
-    std::string s = Format(ReadCString(a[2]), GuestArgs(ctx, a[3], true), false);
-    uint32_t count = a[1];
+namespace {
+
+// longer than count: unterminated and -1
+uint32_t WriteBounded(uint32_t buffer, uint32_t count, const std::string& s) {
     uint32_t n = std::min<uint32_t>(uint32_t(s.size()) + 1, count);
-    std::memcpy(HostPtr(a[0]), s.c_str(), n);
+    std::memcpy(HostPtr(buffer), s.c_str(), n);
     return s.size() < count ? uint32_t(s.size()) : 0xFFFFFFFFu;
+}
+
+}  // namespace
+
+// (buffer, count, format, ...)
+KERNEL_EXPORT(0x13A, _snprintf) {
+    return WriteBounded(a[0], a[1], Format(ReadCString(a[2]), GuestArgs(ctx, 3), false));
+}
+
+// (buffer, count, format, va_list)
+KERNEL_EXPORT(0x14D, _vsnprintf) {
+    return WriteBounded(a[0], a[1], Format(ReadCString(a[2]), GuestArgs(ctx, a[3], true), false));
 }
 
 KERNEL_EXPORT(0x14E, vsprintf) {
@@ -412,140 +456,31 @@ KERNEL_EXPORT(0x3, DbgPrint) {
     return 0;
 }
 
-// SEH: frame handlers run as the console dispatcher runs them
-
 namespace {
 
-constexpr uint32_t kCppException = 0xE06D7363;
-constexpr uint32_t kRecordCode = 0x0;
-constexpr uint32_t kRecordFlags = 0x4;
-constexpr uint32_t kRecordAddress = 0xC;
-constexpr uint32_t kRecordParams = 0x10;
-constexpr uint32_t kRecordInfo = 0x14;
-
-[[noreturn]] void Unhandled(PPCContext& ctx, uint32_t rec, const char* what) {
-    LOGE("%s: code %08X flags %X address %08X params %u", what, R32(rec + kRecordCode), R32(rec + kRecordFlags),
-         R32(rec + kRecordAddress), R32(rec + kRecordParams));
-    uint32_t params = std::min<uint32_t>(R32(rec + kRecordParams), 4);
-    for (uint32_t i = 0; i < params; i++) LOGE("  param %u = %08X", i, R32(rec + kRecordInfo + i * 4));
-    ppc_trap(ctx, uint32_t(ctx.lr), what);
-}
-
-constexpr uint32_t kPdataEntry = 8;
-constexpr uint32_t kPdataLengthShift = 8;
-constexpr uint32_t kPdataLengthMask = 0x3FFFFF;
-constexpr uint32_t kPdataException = 0x80000000;
-constexpr uint32_t kHandlerWords = 8;
-constexpr uint32_t kCSpecificHandler = 0x1A5;
-constexpr uint32_t kScopeSize = 16;
-constexpr uint32_t kFilterAlways = 1;
-constexpr int32_t kContinueExecution = -1;
-constexpr int32_t kContinueSearch = 0;
-constexpr uint32_t kNonContinuable = 0x1;
-constexpr int kMaxFrames = 64;
-
-struct Frame {
-    uint32_t pc;
-    uint32_t sp;
-};
-
-struct Scope {
-    uint32_t begin;
-    uint32_t end;
-    uint32_t filter;
-    uint32_t target;
-};
-
-// 0 for none
-uint32_t PdataEntry(uint32_t pc) {
-    const xex::Image& img = LoadedImage();
-    uint32_t lo = 0;
-    uint32_t hi = img.pdata_size / kPdataEntry;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) / 2;
-        uint32_t entry = img.pdata + mid * kPdataEntry;
-        uint32_t start = R32(entry);
-        uint32_t words = R32(entry + 4) >> kPdataLengthShift & kPdataLengthMask;
-        if (pc < start) hi = mid;
-        else if (pc >= start + words * 4) lo = mid + 1;
-        else return entry;
+// one big endian 64 bit word: entry, depth, sequence
+uint32_t ReplaceSListHead(uint32_t header, bool flush) {
+    auto* word = static_cast<uint64_t*>(HostPtr(header));
+    uint64_t seen = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+    for (;;) {
+        uint64_t v = __builtin_bswap64(seen);
+        uint32_t first = uint32_t(v >> 32);
+        if (!first) return 0;
+        uint64_t depth = v >> 16 & 0xFFFF;
+        uint64_t sequence = v & 0xFFFF;
+        uint64_t next = flush ? 0 : R32(first);
+        uint64_t left = flush || !depth ? 0 : depth - 1;
+        uint64_t want = __builtin_bswap64(next << 32 | left << 16 | sequence);
+        if (__atomic_compare_exchange_n(word, &seen, want, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return first;
     }
-    return 0;
-}
-
-bool IsCSpecificHandler(uint32_t handler) {
-    for (const xex::ImportLibrary& lib : LoadedImage().import_libraries) {
-        if (LibraryFromName(lib.name.c_str()) != Library::Kernel) continue;
-        for (const xex::Import& im : lib.imports)
-            if (im.function && im.ordinal == kCSpecificHandler && im.record == handler) return true;
-    }
-    return false;
-}
-
-bool NextFrame(Frame& f) {
-    uint32_t back = R32(f.sp);
-    if (back <= f.sp || !mem::IsCommitted(back - 8)) return false;
-    f.pc = R32(back - 8);
-    f.sp = back;
-    return true;
-}
-
-int32_t RunFilters(PPCContext& ctx, const Frame& f, uint32_t pointers) {
-    uint32_t entry = PdataEntry(f.pc);
-    if (!entry || !(R32(entry + 4) & kPdataException)) return kContinueSearch;
-    uint32_t start = R32(entry);
-    if (!IsCSpecificHandler(R32(start - kHandlerWords))) return kContinueSearch;
-    uint32_t table = R32(start - kHandlerWords + 4);
-    uint32_t call = f.pc - 4;
-    for (uint32_t i = 0, n = R32(table); i < n; i++) {
-        uint32_t at = table + 4 + i * kScopeSize;
-        Scope s{R32(at), R32(at + 4), R32(at + 8), R32(at + 12)};
-        if (call < s.begin || call >= s.end || !s.target) continue;
-        if (s.filter == kFilterAlways) {
-            LOGE("exception handler at %08X runs its __except block, unwinding is not supported", s.target);
-            ppc_trap(ctx, s.target, "__except");
-        }
-        int32_t verdict = int32_t(CallGuest(ctx, s.filter, {pointers, f.sp}));
-        if (verdict != kContinueSearch) return verdict;
-    }
-    return kContinueSearch;
-}
-
-// no context built: filters see 0
-int32_t Dispatch(PPCContext& ctx, uint32_t rec) {
-    thread_local uint32_t pointers = mem::AllocSystem(8);
-    W32(pointers, rec);
-    W32(pointers + 4, 0);
-    Frame f{uint32_t(ctx.lr), uint32_t(ctx.r[1])};
-    for (int i = 0; i < kMaxFrames; i++) {
-        int32_t verdict = RunFilters(ctx, f, pointers);
-        if (verdict == kContinueExecution) return verdict;
-        if (verdict != kContinueSearch) {
-            LOGE("exception filter returned %d, unwinding is not supported", verdict);
-            ppc_trap(ctx, f.pc, "__except");
-        }
-        if (!NextFrame(f)) break;
-    }
-    return kContinueSearch;
 }
 
 }  // namespace
 
-KERNEL_EXPORT(0x136, RtlRaiseException) {
-    uint32_t rec = a[0];
-    if (R32(rec + kRecordCode) == kCppException) LOGE("C++ throw from %08X", uint32_t(ctx.lr));
-    bool continuable = !(R32(rec + kRecordFlags) & kNonContinuable);
-    if (continuable && Dispatch(ctx, rec) == kContinueExecution) return 0;
-    Unhandled(ctx, rec, "RtlRaiseException");
-}
+// (header): the first entry, now off the list
+KERNEL_EXPORT(0x2C, InterlockedPopEntrySList) { return ReplaceSListHead(a[0], false); }
 
-KERNEL_EXPORT(0x147, RtlUnwind) {
-    LOGE("RtlUnwind to frame %08X, address %08X", a[0], a[1]);
-    ppc_trap(ctx, uint32_t(ctx.lr), "RtlUnwind");
-}
-
-KERNEL_EXPORT(0x1A5, __C_specific_handler) { ppc_trap(ctx, uint32_t(ctx.lr), "__C_specific_handler"); }
-
-KERNEL_EXPORT(0x119, RtlCaptureContext) { return 0; }
+// (header): the whole list, the header left empty
+KERNEL_EXPORT(0x2B, InterlockedFlushSList) { return ReplaceSListHead(a[0], true); }
 
 }  // namespace kernel

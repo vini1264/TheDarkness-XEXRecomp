@@ -14,14 +14,9 @@
 #define PPC_WEAK_FUNC(name, impl) __pragma(comment(linker, "/alternatename:" #name "=" #impl))
 extern "C" __attribute__((used)) inline int _fltused = 0;
 #pragma comment(linker, "/alternatename:??_7type_info@@6B@=_fltused")
-#elif defined(_WIN32)
+#else
 #define PPC_HOST_API __declspec(dllexport)
 #define PPC_HOST_EXPORT __declspec(dllexport)
-#else
-#define PPC_HOST_API
-#define PPC_HOST_EXPORT
-#define PPC_WEAK_FUNC(name, impl) \
-    extern "C" __attribute__((weak, noinline)) void name(PPCContext& __restrict ctx, uint8_t* base) { impl(ctx, base); }
 #endif
 
 #define PPC_FUNC(name) extern "C" PPC_HOST_EXPORT void name(PPCContext& __restrict ctx, uint8_t* base)
@@ -241,6 +236,8 @@ inline void ppc_dcbz(uint8_t* base, uint32_t a, uint32_t line) { std::memset(bas
 
 PPC_HOST_API void ppc_icall(PPCContext& ctx, uint8_t* base, uint32_t target);
 PPC_HOST_API void ppc_jump_ctr(PPCContext& ctx, uint8_t* base);
+// kernel/exceptions.cpp: goes on at lr after a catch block
+PPC_HOST_API void ppc_resume(PPCContext& ctx, uint8_t* base);
 [[noreturn]] PPC_HOST_API void ppc_trap(PPCContext& ctx, uint32_t va, const char* what);
 PPC_HOST_API void ppc_debug_print(uint8_t* base, uint32_t text, uint32_t size);
 PPC_HOST_API void ppc_trace(PPCContext& ctx, uint32_t va, bool entry);

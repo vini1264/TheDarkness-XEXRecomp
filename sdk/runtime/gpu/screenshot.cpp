@@ -77,12 +77,15 @@ void WritePng(const std::filesystem::path& path, uint32_t w, uint32_t h, const s
 
 }  // namespace
 
-void SaveScreenshot(uint32_t w, uint32_t h, const uint8_t* bgra, size_t pitch) {
+void SaveScreenshot(uint32_t w, uint32_t h, const uint8_t* bgra, size_t pitch, bool rgba16) {
     if (!w || !h || !bgra) return;
     std::vector<uint8_t> px(size_t(w) * h * 4);
     for (uint32_t y = 0; y < h; y++) {
         uint8_t* row = &px[size_t(y) * w * 4];
-        std::memcpy(row, bgra + y * pitch, size_t(w) * 4);
+        const uint8_t* from = bgra + y * pitch;
+        if (!rgba16) std::memcpy(row, from, size_t(w) * 4);
+        // the high byte of each channel
+        for (uint32_t x = 0; rgba16 && x < w * 4; x++) row[x] = from[(x % 4 == 0 ? x + 2 : x % 4 == 2 ? x - 2 : x) * 2 + 1];
         for (uint32_t x = 0; x < w; x++) row[x * 4 + 3] = 0xFF;  // alpha means nothing
     }
     std::thread([path = NextPath(), w, h, px = std::move(px)] { WritePng(path, w, h, px); }).detach();

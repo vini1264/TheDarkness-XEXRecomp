@@ -350,7 +350,7 @@ int SendTo(SOCKET s, const uint8_t* data, int len, sockaddr_in to) {
     if (!g_instance) {
         bool noted = NoteBroadcast(s, data, len);
         int r = ::sendto(s, reinterpret_cast<const char*>(data), len, 0, reinterpret_cast<const sockaddr*>(&to),
-                         sizeof(to));
+                        sizeof(to));
         if (!noted) NoteBroadcast(s, data, len);
         return r;
     }
@@ -575,16 +575,41 @@ XAM_EXPORT(0x1, NetDll_WSAStartup) {
 XAM_EXPORT(0x2, NetDll_WSACleanup) { return 0; }
 XAM_EXPORT(0x1B, NetDll_WSAGetLastError) { return t_error; }
 
+// (error)
+XAM_EXPORT(0x1C, NetDll_WSASetLastError) {
+    t_error = a[0];
+    return 0;
+}
+
+constexpr uint32_t kWsaInvalidHandle = 6;
+
 XAM_EXPORT(0x1D, NetDll_WSACreateEvent) {
     auto o = std::make_shared<Object>(ObjType::Event);
     o->notification = true;
     return NewHandle(o);
 }
 
+// (event): 1, or 0 when the handle is not one
+XAM_EXPORT(0x1E, NetDll_WSACloseEvent) {
+    if (kernel::CloseHandle(a[0])) return 1;
+    t_error = kWsaInvalidHandle;
+    return 0;
+}
+
+// (event): 1, or 0 when the handle is not one
+XAM_EXPORT(0x20, NetDll_WSAResetEvent) {
+    ObjectRef o = FromHandle(a[0]);
+    if (!o) {
+        t_error = kWsaInvalidHandle;
+        return 0;
+    }
+    kernel::ResetEvent(*o);
+    return 1;
+}
+
 XAM_EXPORT(0x21, NetDll_WSAWaitForMultipleEvents) {
     constexpr uint32_t kInfinite = 0xFFFFFFFF;
     constexpr int64_t kTicksPerMs = 10000;
-    constexpr uint32_t kWsaInvalidHandle = 6;
     constexpr uint32_t kWsaWaitFailed = 0xFFFFFFFF;
     std::vector<ObjectRef> events;
     for (uint32_t i = 0; i < a[0]; i++) {
@@ -897,6 +922,13 @@ XAM_EXPORT(0x33, NetDll_XNetStartup) {
 
 XAM_EXPORT(0x34, NetDll_XNetCleanup) { return 0; }
 
+// (id out): Live gives it when the console signs in there
+XAM_EXPORT(0x135, XNetLogonGetMachineID) {
+    constexpr uint32_t kNotSignedIn = 0x80151802;
+    W64(a[0], 0);
+    return kNotSignedIn;
+}
+
 XAM_EXPORT(0x136, XNetLogonGetTitleID) { return LoadedImage().title_id; }
 
 XAM_EXPORT(0x35, NetDll_XNetRandom) {
@@ -941,6 +973,10 @@ XAM_EXPORT(0x39, NetDll_XNetXnAddrToInAddr) {
 }
 
 XAM_EXPORT(0x3A, NetDll_XNetServerToInAddr) { return kNetDown; }
+XAM_EXPORT(0x3B, NetDll_XNetTsAddrToInAddr) { return kNetDown; }
+
+// (caller, port): the host uses the title's own
+XAM_EXPORT(0x54, NetDll_XNetSetSystemLinkPort) { return 0; }
 
 XAM_EXPORT(0x3C, NetDll_XNetInAddrToXnAddr) {
     uint32_t ina = HostIn(a[1]);
@@ -1014,6 +1050,13 @@ XAM_EXPORT(0x47, NetDll_XNetQosServiceLookup) { return kNetDown; }
 XAM_EXPORT(0x48, NetDll_XNetQosRelease) { return 0; }
 
 XAM_EXPORT(0x49, NetDll_XNetGetTitleXnAddr) {
+    Init();
+    OwnXnAddr(static_cast<uint8_t*>(HostPtr(a[1])));
+    return kXnAddrEthernet;
+}
+
+// (caller, address out): the title's own address
+XAM_EXPORT(0x4A, NetDll_XNetGetDebugXnAddr) {
     Init();
     OwnXnAddr(static_cast<uint8_t*>(HostPtr(a[1])));
     return kXnAddrEthernet;

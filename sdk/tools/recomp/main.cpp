@@ -62,6 +62,10 @@ static bool LoadXex(const toml::table& t, Config& cfg) {
     if (auto a = x["releases"].as_array())
         for (auto& i : *a)
             if (auto s = i.value<std::string>()) cfg.releases.push_back(*s);
+    if (auto a = x["modules"].as_array())
+        for (auto& i : *a)
+            if (auto s = i.value<std::string>()) cfg.modules.push_back(*s);
+    if (auto v = x["module_partitions"].value<int64_t>()) cfg.module_partitions = uint32_t(*v);
     if (auto a = x["data_ranges"].as_array())
         for (auto& i : *a)
             if (auto r = i.as_array(); r && r->size() == 2)
@@ -177,7 +181,6 @@ static bool LoadOverrides(const toml::table& t, Config& cfg) {
     return true;
 }
 
-// config keys beyond [xex], [functions], [symbols], [data], [layout]
 static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_dir) {
     toml::table t;
     try {
@@ -226,9 +229,20 @@ static std::vector<std::string> LayoutKeys(const fs::path& xdk_dir, const Config
     return {keys.begin(), keys.end()};
 }
 
+// written by the executable (runtime/cpu/dispatch.cpp)
+static void LoadMissed(const fs::path& path, Config& cfg) {
+    std::ifstream f(path);
+    uint32_t entry = 0;
+    uint32_t va = 0;
+    while (f >> std::hex >> entry >> va) cfg.missed.emplace(entry, va);
+}
+
 // overrides analysis couldn't apply are config mistakes
 static bool CheckOverrides(const Analysis& an) {
     bool ok = true;
+    for (auto& [entry, va] : an.cfg.missed)
+        if (entry == an.img.entry && !an.functions.count(va))
+            std::fprintf(stderr, "missed.txt: %08X is not code, the game called a bad pointer\n", va);
     for (auto& [at, end] : an.cfg.function_ends)
         if (!an.functions.count(at) || (end && end <= at)) {
             std::fprintf(stderr, "[[function]] %08X: not decodable code or end not above it\n", at);
@@ -244,14 +258,31 @@ static bool CheckOverrides(const Analysis& an) {
     return ok;
 }
 
-// host overrides found as PPC_FUNC(sub_X) in the sources
-static void FindOverrides(const fs::path& src, const fs::path& list, Config& cfg) {
+// src/<dir> of another image (generated/<dir>) is skipped
+static std::set<std::string> OtherImageDirs(const fs::path& cfg_path, const Config& cfg) {
+    std::set<std::string> dirs;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(cfg_path.parent_path(), ec)) {
+        if (e.path().extension() != ".toml") continue;
+        try {
+            toml::table t = toml::parse_file(e.path().string());
+            std::optional<std::string> out = t["xex"]["out"].value<std::string>();
+            if (out && !t["xex"]["release_of"] && *out != cfg.out_dir) dirs.insert(fs::path(*out).filename().string());
+        } catch (const toml::parse_error&) {
+        }
+    }
+    return dirs;
+}
+
+static void FindOverrides(const fs::path& src, const fs::path& cfg_path, Config& cfg) {
     static const std::string kOverride = "PPC_FUNC(sub_";
-    std::ifstream saved(list);
+    std::ifstream saved(cfg_path.parent_path() / (cfg_path.stem().string() + ".overrides"));
     for (uint32_t va; saved >> std::hex >> va;) cfg.overridden.insert(va);
     if (!fs::is_directory(src)) return;
+    std::set<std::string> others = OtherImageDirs(cfg_path, cfg);
     for (auto& e : fs::recursive_directory_iterator(src)) {
         if (!e.is_regular_file()) continue;
+        if (others.count(e.path().lexically_relative(src).begin()->string())) continue;
         std::ifstream f(e.path(), std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), {});
         for (size_t at = text.find(kOverride); at != std::string::npos; at = text.find(kOverride, at + 1)) {
@@ -262,14 +293,86 @@ static void FindOverrides(const fs::path& src, const fs::path& list, Config& cfg
     }
 }
 
-static bool ReadFile(const fs::path& path, std::vector<uint8_t>& data) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        std::fprintf(stderr, "cannot open %s\n", path.string().c_str());
-        return false;
+// the first argument of each use of a macro in the host's sources
+static std::set<std::string> MacroArguments(const fs::path& sources, const std::string& macro) {
+    std::set<std::string> arguments;
+    for (auto& e : fs::recursive_directory_iterator(sources)) {
+        if (e.path().extension() != ".cpp") continue;
+        std::ifstream f(e.path(), std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), {});
+        for (size_t at = text.find(macro); at != std::string::npos; at = text.find(macro, at + 1)) {
+            size_t argument = at + macro.size();
+            arguments.insert(text.substr(argument, text.find_first_of(",)", argument) - argument));
+        }
     }
-    data.assign(std::istreambuf_iterator<char>(f), {});
-    return true;
+    return arguments;
+}
+
+// named functions the host's sources replace
+static std::set<uint32_t> ReplacedByHost(const fs::path& sources, const Config& cfg) {
+    std::set<uint32_t> replaced;
+    for (std::string macro : {"HLE_FUNC(", "PPC_FUNC(GUEST("})
+        for (const std::string& name : MacroArguments(sources, macro))
+            if (auto symbol = cfg.symbols.find(name); symbol != cfg.symbols.end() && symbol->second)
+                replaced.insert(symbol->second);
+    return replaced;
+}
+
+// library and ordinal
+static std::set<std::pair<std::string, uint32_t>> HostExports(const fs::path& sources) {
+    std::set<std::pair<std::string, uint32_t>> exports;
+    for (auto [macro, library] : {std::pair{"KERNEL_EXPORT(", "xboxkrnl.exe"}, std::pair{"XAM_EXPORT(", "xam.xex"},
+                                  std::pair{"XBDM_EXPORT(", "xbdm.xex"}})
+        for (const std::string& ordinal : MacroArguments(sources, macro)) exports.emplace(library, ParseAddr(ordinal));
+    return exports;
+}
+
+// Exports only drivers the host never starts would call
+static bool NeverStarted(const Function& import) {
+    static const std::set<uint32_t> ordinals = {0x34, 0x35, 0x37, 0x39, 0x3B, 0x41, 0x45, 0x47,
+                                                0x109, 0x6D, 0x7A, 0x2B1, 0x2E1};
+    return import.library == "xboxkrnl.exe" && ordinals.count(import.ordinal);
+}
+
+static void PrintCallers(const HostNeed& need) {
+    std::fprintf(stderr, ", called by");
+    for (uint32_t c : need.callers) std::fprintf(stderr, " %08X", c);
+    std::fprintf(stderr, "\n");
+}
+
+// what the game may reach that the host does not have
+static void ReportHostNeeds(const Analysis& an, const fs::path& xdk_dir) {
+    fs::path sources = xdk_dir.parent_path() / "runtime";
+    if (!fs::is_directory(sources / "xdk")) return;  // the player's PC, which has no SDK
+    std::vector<HostNeed> hardware;
+    std::vector<HostNeed> imports;
+    std::set<std::pair<std::string, uint32_t>> exports = HostExports(sources);
+    for (const HostNeed& need : an.HostNeeds(ReplacedByHost(sources, an.cfg))) {
+        const Function& f = an.functions.at(need.function);
+        if (need.reg) hardware.push_back(need);
+        else if (!exports.count({f.library, f.ordinal}) && !NeverStarted(f)) imports.push_back(need);
+    }
+    if (!hardware.empty())
+        std::fprintf(stderr, "library code that uses the console's hardware itself, the game crashes if it runs. Name "
+                             "its functions in [symbols]:\n");
+    for (const HostNeed& need : hardware) {
+        std::fprintf(stderr, "  %08X, %s %08X", need.function,
+                     need.reg >> 16 == 0x7FEA ? "XMA decoder" : "GPU register", need.reg);
+        PrintCallers(need);
+    }
+    if (!imports.empty())
+        std::fprintf(stderr, "console functions the SDK does not have yet, the game crashes if it calls one:\n");
+    for (const HostNeed& need : imports) {
+        const Function& f = an.functions.at(need.function);
+        std::fprintf(stderr, "  %s 0x%X", f.library.c_str(), f.ordinal);
+        PrintCallers(need);
+    }
+}
+
+static bool ReadFile(const fs::path& path, std::vector<uint8_t>& data) {
+    if (xex::ReadGameFile(path, data)) return true;
+    std::fprintf(stderr, "cannot open %s\n", path.string().c_str());
+    return false;
 }
 
 static bool ReadImage(const fs::path& path, xex::Image& img) {
@@ -405,7 +508,7 @@ static bool BuildRelease(Config& cfg, const fs::path& cfg_path, const fs::path& 
     for (auto& [name, va] : base.symbols)
         if (va) base.overridden.insert(va);
     fs::path beside = base_path.parent_path() / base_path.stem();
-    FindOverrides(src, beside.string() + ".overrides", base);
+    FindOverrides(src, base_path, base);
     Canonical canon{&base, {}, "", {}};
     std::ifstream stubs(beside.string() + ".stubs");
     for (uint32_t va; stubs >> std::hex >> va;) canon.stubs.push_back(va);
@@ -431,26 +534,47 @@ static bool BuildRelease(Config& cfg, const fs::path& cfg_path, const fs::path& 
     return CodeGen(an, out_dir, &canon).Run();
 }
 
+// A title DLL into its own DLL, without the config's names
+static bool BuildModule(const Config& title, const fs::path& xex_path, const fs::path& out_dir) {
+    xex::Image img;
+    if (!ReadImage(xex_path, img)) return false;
+    std::fprintf(stderr, "%s: entry %08X base %08X\n", xex_path.filename().string().c_str(), img.entry, img.base);
+    Config cfg;
+    cfg.library = xex_path.filename().string();
+    cfg.partitions = title.module_partitions;
+    cfg.missed = title.missed;
+    Analysis an(img, cfg);
+    an.Run();
+    if (!CheckOverrides(an)) return false;
+    fs::create_directories(out_dir);
+    return CodeGen(an, out_dir, nullptr, true).Run();
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> args;
     fs::path xdk_dir;
     fs::path update_path;
     bool usage = false;
+    bool module = false;
     for (int i = 1; i < argc; i++) {
         bool xdk = !std::strcmp(argv[i], "--xdk");
         bool update = !std::strcmp(argv[i], "--update");
-        if (!xdk && !update) args.push_back(argv[i]);
+        if (!std::strcmp(argv[i], "--module")) module = true;
+        else if (!xdk && !update) args.push_back(argv[i]);
         else if (++i >= argc) usage = true;
         else (xdk ? xdk_dir : update_path) = argv[i];
     }
-    if (args.empty() || usage) {
+    if (args.empty() || usage || (module && args.size() != 3)) {
         std::fprintf(stderr, "usage: xex_recomp <config.toml> [xex override] [out override] [--xdk <SDK xdk folder>] "
-                             "[--update <title update package>]\n");
+                             "[--update <title update package>]\n"
+                             "       xex_recomp <config.toml> <title DLL> <out> --module [--xdk <SDK xdk folder>]\n");
         return 1;
     }
     Config cfg;
     fs::path cfg_path = args[0];
     if (!LoadConfig(cfg_path, cfg, xdk_dir)) return 1;
+    LoadMissed(cfg_path.parent_path() / "missed.txt", cfg);
+    if (module) return BuildModule(cfg, args[1], args[2]) ? 0 : 1;
     if (!cfg.releases.empty()) {
         if (xdk_dir.empty()) {
             std::fprintf(stderr, "%s: [xex] releases needs --xdk <the SDK's xdk folder>\n", args[0].c_str());
@@ -484,10 +608,11 @@ int main(int argc, char** argv) {
     if (!cfg.release_of.empty()) return BuildRelease(cfg, cfg_path, xdk_dir, root / "src", img, out_dir) ? 0 : 1;
     for (auto& [name, va] : cfg.symbols)
         if (va) cfg.overridden.insert(va);
-    FindOverrides(root / "src", cfg_path.parent_path() / (cfg_path.stem().string() + ".overrides"), cfg);
+    FindOverrides(root / "src", cfg_path, cfg);
     Analysis an(img, cfg);
     an.Run();
     if (!CheckOverrides(an)) return 1;
+    ReportHostNeeds(an, xdk_dir);
     fs::create_directories(out_dir);
     std::ofstream list(out_dir / "overrides.txt");
     for (uint32_t va : cfg.overridden) list << std::hex << va << "\n";

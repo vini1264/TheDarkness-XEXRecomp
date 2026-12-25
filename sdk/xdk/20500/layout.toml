@@ -1,0 +1,107 @@
+# XDK 2.0.20500 data layout the host reads, emitted as XDK_<name> in image_symbols.h
+# D3D9 and D3D9LTCG. The instrumented D3D9I grows the device from the command buffer on: a title linking it needs
+# Device_CommandBuffer = 0x35F4, Device_RingBase = 0x3B60, Device_RingSegment = 0x3B68, Device_RingSegmentStart = 0x3B78,
+# Device_VblankCallback = 0x41C8, Device_VblankCount = 0x41CC, Device_Swaps = 0x41E4, Device_FlipQueue = 0x41E8,
+# Device_VblankLock = 0x4274 and Device_CreateFlags = 0x5F20 in its own [layout]
+[layout]
+# the device: fetch constants (32 x 6 dwords), float constants (vertex 256 float4 then pixel 256), bools, loops
+# constants a draw must send (DrawIndexedVertices 820EAA40): vertex then pixel, a bit per 4 registers, top bit first
+Device_ConstantsDirty = 0x0
+Device_FetchConstants = 0x480
+Device_VsConstants = 0x780
+Device_BoolConstants = 0x2780
+Device_LoopConstants = 0x27A0
+# the register shadow, a bank per 0x80 registers from 0x2000 (draw flush 820EAA40, Resolve 820E8850)
+Device_Reg2000 = 0x2880
+Device_Reg2080 = 0x28C0
+Device_Reg2100 = 0x28CC
+Device_Reg2180 = 0x2920
+Device_Reg2200 = 0x2934
+Device_Reg2280 = 0x2964
+Device_Reg2300 = 0x29B8
+Device_Reg2380 = 0x2A50
+# fences: writeback block pointer ([0] last fence passed), next fence, flags (bit 1 fences written by the CPU)
+Device_Writeback = 0x2B10
+Device_Fence = 0x2B1C
+Device_GpuFlags = 0x2B3D
+Device_GpuFlagCpuFences = 2
+# the kick in MakeSpace writes the next fence (820DE6D0 to 820DE590)
+Device_KickFences = 1
+# SetFVF points it at the device's own declaration (D3D9I 827A1EF8); SetStreamSource 820E5310 writes the fetch constants
+Device_VertexDeclaration = 0x2F58
+Device_IndexBuffer = 0x318C
+Device_RenderTargets = 0x3190
+Device_DepthStencil = 0x31A0
+Device_StreamStrides = 0x31E8
+Device_PixelShader = 0x328C
+Device_VertexShader = 0x3290
+# BeginVertices 820E9B40 leaves its draw packet's end here, DrawVerticesUP 820EA000 moves the ring write to it
+Device_VerticesEnd = 0x3594
+# the command buffer being recorded, 0 for none (the kick 820DE6D0, D3D9I BeginCommandBuffer 827A6218)
+Device_CommandBuffer = 0x35E0
+# the command ring: write pointer, segment end, limit, base, segment size, segment start (820DD970)
+Device_RingWrite = 0x30
+Device_RingSegmentEnd = 0x34
+Device_RingLimit = 0x38
+Device_RingBase = 0x3B4C
+Device_RingSegment = 0x3B54
+Device_RingSegmentStart = 0x3B64
+# vertical blank (820E70E0 from InterruptHandler 820DEFB0): callback, count (the time base after it), swaps, a queue of
+# 16 flips {front address, due count} with its read then write index after it, the lock
+Device_VblankCallback = 0x41B4
+Device_VblankCount = 0x41B8
+Device_Swaps = 0x41D0
+Device_FlipQueue = 0x41D4
+Device_VblankLock = 0x4260
+# the present interval: Reset 827B97E0 copies the present parameters, this 0x34 into them
+Device_PresentInterval = 0x3644
+# the behaviour flags CreateDevice keeps, and the one that leaves out D3D's hardware threads (820EC7D0)
+Device_CreateFlags = 0x5EC8
+Device_NoHardwareThreads = 0x100
+# predicated tiling (D3D9I BeginCommandBuffer 827A6218 writes them all): flags byte and its tiling bit, tile count, tile
+# rects (16 bytes each) and their top left aligned to 32 (8 bytes each), extent (x then y). Device_TilingTargets is not
+# proven yet, no title seen links BeginTiling
+Device_TilingFlags = 0x2B3C
+Device_TilingOn = 0x20
+Device_TileCount = 0x32C4
+Device_TileRects = 0x32C8
+Device_TileRectsAligned = 0x33B8
+Device_TileRectsAlignedStride = 8
+Device_TilingExtent = 0x3474
+Texture_FetchConstant = 0x1C
+# shader objects: the block listing the float literals the library has the GPU load at the draw (D3D9I 827A4448), and the
+# CPU address their data offsets count from
+PixelShader_Literals = 0x28
+PixelShader_LiteralBase = 0x18
+VertexShader_Literals = 0x368
+VertexShader_LiteralBase = 0x20
+# shader objects: the container's copy and the microcode (D3D9I pixel 827A23A0 and 827A1A00, vertex 827A24F8 and
+# 827A2548); titles place their shaders with these, so the host reads the object at its first draw
+PixelShader_Container = 0x28
+PixelShader_Code = 0x18
+VertexShader_Container = 0x368
+VertexShader_Code = 0x20
+VertexDeclaration_Count = 0x18
+VertexDeclaration_Elements = 0x34
+# index buffer: format (bit 31 32 bit indices, endian at 29), CPU address
+IndexBuffer_Format = 0x0
+IndexBuffer_Address = 0x18
+IndexBuffer_Endian = 29
+Query_Type = 0x4
+# shader containers (0x102A11xx): the header field holding the info block's offset, then the info block
+Shader_Magic = 0x102A11
+Shader_Info = 0x18
+ShaderInfo_Code = 0x0
+ShaderInfo_CodeSize = 0x4
+ShaderInfo_ProgramControl = 0x8
+ShaderInfo_ContextMisc = 0xC
+ShaderInfo_Interpolators = 0x14
+PixelInfo_Inputs = 0x20
+VertexInfo_Skip = 0x18
+VertexInfo_ElementCount = 0x1C
+VertexInfo_OutputCount = 0x20
+VertexInfo_Elements = 0x24
+# XAUDIO2_VOICE_DETAILS after its creation flags: channels, then the rate, no active flags (GetVoiceDetails 82692DB0 and
+# 82685E50 beside the D3D9I copy)
+XAudio2_VoiceDetailsChannels = 0x4
+XAudio2_VoiceDetailsRate = 0x8

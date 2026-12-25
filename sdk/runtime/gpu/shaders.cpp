@@ -1,10 +1,12 @@
 #include "gpu/shaders.h"
 
 #include <algorithm>
-#include <cmath>
+#include <bitset>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
+
+#include "app/app.h"
 
 namespace gpu {
 
@@ -242,6 +244,17 @@ struct Fetch {
     // 3 two-dword constants per fetch slot
     uint32_t VertexConst() const { return Bits(w0, 20, 5) * 3 + Bits(w0, 25, 2); }
     uint32_t IndexComponent() const { return Bits(w0, 30, 2); }
+    bool IndexRounded() const { return Bits(w1, 15, 1); }  // to the nearest vertex, else cut down
+    // vertex: D3D patches it to the declaration's
+    uint32_t VertexOffset() const { return Bits(w2, 8, 22) * 4; }
+    uint32_t VertexStride() const { return Bits(w2, 0, 8) * 4; }
+    bool VertexMini() const { return Bits(w1, 30, 1); }  // takes the stride of the full fetch before it
+    uint32_t VertexFormat() const {
+        uint32_t f = Bits(w1, 16, 6) | Bits(w1, 24, 6) << 10;
+        if (Bits(w1, 12, 1)) f |= kFetchSigned;
+        if (Bits(w1, 13, 1)) f |= kFetchInteger;
+        return f;
+    }
     uint32_t TextureConst() const { return Bits(w0, 20, 5); }
     bool Unnormalized() const { return Bits(w0, 25, 1); }
     uint32_t CoordComponent(int i) const { return Bits(w0, 26 + 2 * i, 2); }
@@ -261,8 +274,9 @@ enum : uint32_t { kDim1D = 0, kDim2D = 1, kDim3D = 2, kDimCube = 3 };
 constexpr uint32_t kExportPosition = 62;
 constexpr uint32_t kExportPointSize = 63;
 constexpr uint32_t kExportDepth = 61;
-constexpr uint32_t kMemExportFirst = 32;
-constexpr uint32_t kMemExportLast = 37;
+constexpr uint32_t kExportAddress = 32;
+constexpr uint32_t kExportData = 33;  // to 37
+constexpr uint32_t kExportDataCount = 5;
 constexpr uint32_t kInterpolators = 16;
 constexpr uint32_t kColorTargets = 4;
 
@@ -281,18 +295,41 @@ cbuffer Draw : register(b2) {
     float g_vpos_scale;
     uint g_vtx_fmt;
 )";
-// point sampled resolve: the texel the console picks
-const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s) {
-    float2 at = floor(g_pixel);
-    float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
-    float2 back = ddx_fine(uv) * sub.x + ddy_fine(uv) * sub.y;
-    float2 title = floor((uv - back) * size / s + 1.0 / 1024);
-    return (title * s + 0.5) / size + back;
+// gradients from the triangle's vertices, host ones are too coarse
+const char* kGradients = R"(static float4 g_in[16];
+static float4 g_dx[16];
+static float4 g_dy[16];
+float2 Gradient(float v) {
+    float2 d = float2(ddx(v), ddy(v));
+    [unroll] for (uint k = 0; k < 16; k++) {
+        [unroll] for (uint c = 0; c < 4; c++) {
+            if (asuint(v) == asuint(g_in[k][c])) d = float2(g_dx[k][c], g_dy[k][c]);
+        }
+    }
+    return d;
 }
-// a title sized texture read one texel per title pixel (a copy, a lookup table): every host pixel of the title pixel
-// reads at its centre, the console's coordinate (the middle of its host pixels, g_centre_shift earlier with whole
-// pixel centres), so linear filtering adds no neighbour at a scale
-float2 TitleTexel(float2 uv, float2 size) {
+float4 Gradients(float2 v) {
+    float2 x = Gradient(v.x);
+    float2 y = Gradient(v.y);
+    return float4(x, y);
+}
+)";
+
+// the console's texel, then the host texel in it
+const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, float q, bool depth) {
+    float2 at = floor(g_pixel) - q;
+    float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
+    float2 dx = ddx_fine(uv);
+    float2 dy = ddy_fine(uv);
+    float2 back = dx * sub.x + dy * sub.y;
+    float2 title = floor((uv - back) * size / s + 1.0 / 1024);
+    bool aligned = abs(dx.y) + abs(dy.x) <= 1e-3 * (abs(dx.x) + abs(dy.y));
+    float2 own = floor(uv * size / s + 1.0 / 1024);
+    return depth && !aligned ? (own * s + 0.5 + q) / size : (title * s + 0.5 + q) / size + back;
+}
+)";
+// 1:1 title copies read each texel at its centre when scaled
+const char* kTitleTexel = R"(float2 TitleTexel(float2 uv, float2 size) {
     float2 dx = ddx_fine(uv);
     float2 dy = ddy_fine(uv);
     float k = g_vpos_scale;
@@ -305,58 +342,32 @@ float2 TitleTexel(float2 uv, float2 size) {
     return one ? uv + dx * d.x + dy * d.y : uv;
 }
 )";
-// unused: no backend sets DrawConstants::wide_ps
-const char* kWideTap = R"(// the i-th of s reads on an axis: the 2s host texels from title texel j0 on, (1 - f) / s each in j0's, f / s each
-// in the next one's, taken two by two, a linear read between each pair weighted as the two are
-void WideAxis(bool direct, float u, float size, float j0, float f, int s, int i, out float at, out float w) {
-    if (direct) {
-        at = u;
-        w = 1;
-        return;
-    }
-    int a = 2 * i;
-    float wa = (a < s ? 1 - f : f) / s;
-    float wb = (a + 1 < s ? 1 - f : f) / s;
-    w = wa + wb;
-    at = (j0 * s + a + 0.5 + (w > 0 ? wb / w : 0)) / size;
+// the console's gamma: four straight pieces, 10 bits out
+const char* kLinear = R"(float4 Linear(float4 c, uint mask) {
+    float4 g = saturate(c) * 255;
+    float4 mid = 4 * g - 256;
+    float4 top = 8 * g - 1024;
+    float4 l = max(g, 2 * g - 64);
+    l = lerp(l, mid + floor(mid / 256), step(96, g));
+    l = lerp(l, top + floor(top / 128), step(192, g));
+    return lerp(c, saturate(l / 1023), float4(mask & 1, mask >> 1 & 1, mask >> 2 & 1, mask >> 3 & 1));
 }
-float4 WideTap(Texture2D<float4> t, SamplerState smp, float2 uv, float2 size, bool lone) {
+)";
+// averages title texels so blurs keep their width at scale
+const char* kWideTap = R"(float4 WideTap(Texture2D<float4> t, SamplerState s, float2 uv, float2 size, bool blur) {
     float2 foot = max(abs(ddx_fine(uv)), abs(ddy_fine(uv))) * size;
-    float2 off = abs(frac(uv * size) - 0.5);
-    // per axis, without vector logic operators (HLSL 2021 and FXC disagree on them)
-    float2 direct = lone ? step(foot, 1.25) : step(foot, 0.75) + step(abs(foot - 1), 2e-3) * step(off, 0.05);
-    int s = max((int)round(g_wide_scale), 1);
-    int nx = direct.x > 0 ? 1 : s;
-    int ny = direct.y > 0 ? 1 : s;
-    if (nx * ny == 1) return t.SampleLevel(smp, uv, 0);
-    float2 p = uv * size / s - 0.5;
-    float2 j0 = floor(p);
-    float2 f = p - j0;
+    float texels = max(foot.x, foot.y);  // host texels a pixel
+    bool smaller = texels >= 1.5;
+    // a magnified read stays as it is, and so does a 1:1 read that is no blur
+    if (!smaller && !(blur && texels > 0.75)) return t.SampleLevel(s, uv, 0);
+    float span = smaller ? 3 : 1;
+    int n = (int)ceil(span * g_wide_scale / (smaller ? 2 : 1));
+    float2 gap = span * g_wide_scale / (n * size);
     float4 c = 0;
-    // up to a render scale of 4 unrolled, each axis's reads worked out once
-    if (s <= 4) {
-        float ax[4], wx[4], ay[4], wy[4];
-        [unroll] for (int i = 0; i < 4; i++) {
-            WideAxis(direct.x > 0, uv.x, size.x, j0.x, f.x, s, i, ax[i], wx[i]);
-            WideAxis(direct.y > 0, uv.y, size.y, j0.y, f.y, s, i, ay[i], wy[i]);
-        }
-        [unroll] for (int y = 0; y < 4; y++) {
-            [unroll] for (int x = 0; x < 4; x++) {
-                [branch] if (x < nx && y < ny) c += wx[x] * wy[y] * t.SampleLevel(smp, float2(ax[x], ay[y]), 0);
-            }
-        }
-        return c;
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) c += t.SampleLevel(s, uv + gap * (float2(x, y) - (n - 1) * 0.5), 0);
     }
-    [loop] for (int y = 0; y < ny; y++) {
-        float ay, wy;
-        WideAxis(direct.y > 0, uv.y, size.y, j0.y, f.y, s, y, ay, wy);
-        [loop] for (int x = 0; x < nx; x++) {
-            float ax, wx;
-            WideAxis(direct.x > 0, uv.x, size.x, j0.x, f.x, s, x, ax, wx);
-            c += wx * wy * t.SampleLevel(smp, float2(ax, ay), 0);
-        }
-    }
-    return c;
+    return c / (n * n);
 }
 )";
 
@@ -374,13 +385,19 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     float2 g_point_size;
     float2 g_point_limit;
     float2 g_point_ndc;
+    uint g_depth_ps;
+    float g_resolve_centred;
+    float4 g_color_exp;
+    uint g_snap_centres;
+    uint g_float10;
+    uint g_blur_ps;
     float g_centre_shift;
     uint4 g_vs_link;
     uint4 g_vs_exp[4];
     uint4 g_ps_exp[4];
 };
 
-// a fetch's exponent adjust as RuntimeOptions packs it: 2^n on the components it scales
+// a fetch's exponent adjust as RuntimeOptions packs it: 2^n on the components it scales, the gamma ones above them
 float4 ExpScale(uint e) {
     float s = exp2(float(int(e << 24) >> 24));
     return float4((e & 0x100) ? s : 1, (e & 0x200) ? s : 1, (e & 0x400) ? s : 1, (e & 0x800) ? s : 1);
@@ -471,11 +488,22 @@ float Comp32(uint v, uint flags) {
     return (flags & 2) ? float(v) : float(v) / 4294967295.0;
 }
 
-float Pick(float4 v, uint s) { return s < 4 ? v[s] : (s == 5 ? 1.0 : 0.0); }
+)";
+
+const char* kAnyLayout = R"(float Pick(float4 v, uint s) { return s < 4 ? v[s] : (s == 5 ? 1.0 : 0.0); }
 
 float4 VertexFetch(uint k, float index) {
     uint4 d = g_vfetch[k];
-    uint at = d.x + uint(max(int(round(index)), 0)) * d.y;
+)";
+
+// its indices must stay inside v
+const char* kKnownLayout = R"(float Pick(float4 v, uint s) { return s < 4 ? v[s & 3] : (s == 5 ? 1.0 : 0.0); }
+
+float4 VertexFetch(uint k, float index, uint format, uint swizzle) {
+    uint4 d = uint4(g_vfetch[k].xy, format, swizzle);
+)";
+
+const char* kVertexFetchBody = R"(    uint at = d.x + uint(max(int(round(index)), 0)) * d.y;
     uint fmt = d.z & 63;
     uint fl = (d.z >> 6) & 3;
     uint endian = (d.z >> 8) & 3;
@@ -515,6 +543,23 @@ float4 VertexFetch(uint k, float index) {
 
 const char* kPixelPrelude = R"(static float4 oC[4];
 static float oDepth;
+
+)";
+
+// four floats an element (memexport.h); y: 2^23 + index
+const char* kExportPrelude = R"(RWByteAddressBuffer g_exports : register(u0, space3);
+static float4 g_export_at;
+static float4 g_export_data[5];
+void Export(uint i) {
+    uint index = asuint(g_export_at.y) - 0x4B000000 + i;
+    if (index < (asuint(g_export_at.w) & 0x7FFFFF)) g_exports.Store4(index * 16, asuint(g_export_data[i]));
+}
+
+)";
+
+const char* kNoExportPrelude = R"(static float4 g_export_at;
+static float4 g_export_data[5];
+void Export(uint i) {}
 
 )";
 
@@ -566,8 +611,8 @@ std::string PrevBody(const std::string& body) {
 class Translator {
 public:
     Translator(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt, ShaderInfo& info,
-               ShaderTarget target)
-        : stage_(stage), code_(code), dwords_(dwords), opt_(opt), info_(info), target_(target) {}
+               ShaderTarget target, const FetchLayouts& layouts)
+        : stage_(stage), code_(code), dwords_(dwords), opt_(opt), info_(info), target_(target), layouts_(layouts) {}
 
     std::string Translate();
 
@@ -575,6 +620,7 @@ private:
     bool Pixel() const { return stage_ == ShaderStage::Pixel; }
     bool Dxbc() const { return target_ == ShaderTarget::Dxbc; }
     bool Spirv() const { return target_ == ShaderTarget::Spirv; }
+    bool Barycentric() const { return Pixel() && opt_.barycentrics && target_ != ShaderTarget::Dxbc; }
     // SPIR-V: one set per stage
     std::string Slot(char kind, uint32_t i) const {
         if (!Spirv()) return F("%c%u", kind, i);
@@ -591,6 +637,8 @@ private:
     }
 
     void EmitStraight(const std::vector<Cf>& cfs);
+    void EmitLoopStart(const Cf& cf);
+    void EmitLoopEnd();
     void EmitDispatch(const std::vector<Cf>& cfs);
     bool EmitBranch(const Cf& cf, uint32_t index, uint32_t count);
     void EmitExec(const Cf& cf);
@@ -598,6 +646,7 @@ private:
     void EmitVertexFetch(const Fetch& f, uint32_t address);
     void EmitTextureFetch(const Fetch& f);
     void EmitExport(const Alu& a, bool vector, bool scalar);
+    void NoteExportStream(const Alu& a);
     void EmitWrite(const std::string& dst, uint32_t swizzle, const char* src);
     void NoteWrite(uint32_t reg, bool rel, bool x);
 
@@ -614,22 +663,150 @@ private:
     std::string Entry() const;
     std::string VertexEntry() const;
 
+    // what an op reads and writes, for ShaderInfo::position
+    struct Flow {
+        std::bitset<256> reads;  // a bit per component, x of r0 first
+        std::bitset<256> writes;
+        bool reads_prev = false;
+        bool writes_prev = false;
+        bool position = false;  // exports it
+        bool sure = true;       // not under a bool constant's condition
+        uint32_t step = 0;      // its instruction, whose ops read before either writes
+        uint64_t constants[2] = {};
+    };
+    Flow& NewFlow();
+    void NoteSource(Flow& f, const Alu& a, int n, bool force_const, uint32_t want);
+    void NoteAlu(const Alu& a, bool vector, bool scalar, uint32_t used, bool const_op);
+    void NoteFetch(const Fetch& f);
+    void PositionConstants();
+
     ShaderStage stage_;
     const uint32_t* code_;
     size_t dwords_;
     const ShaderOptions& opt_;
     ShaderInfo& info_;
     ShaderTarget target_;
+    const FetchLayouts& layouts_;
     std::string body_;
     int indent_ = 0;
     bool index_written_ = false;
+    bool corners_written_ = false;  // vertex: r1, where a tessellated triangle's indices arrive, written
     uint8_t fetched_[64] = {};
     uint32_t coords_kept_ = 0;
     bool weighted_ = false;
     bool hooked_ = false;
+    bool exports_memory_ = false;
     bool resolve_fetches_ = false;
-    uint8_t wide_fetches_[32] = {};
+    uint32_t full_stride_ = 0;      // vertex: the last full fetch's stride, which mini fetches share
+    bool full_rounded_ = false;     // and its index rounding
+    std::vector<Flow> flows_;
+    uint32_t step_ = 0;
+    bool sure_ = true;
+    // vertex: straight code, so flows_ is reliable
+    bool plain_ = true;
 };
+
+Translator::Flow& Translator::NewFlow() {
+    Flow& f = flows_.emplace_back();
+    f.sure = sure_;
+    f.step = step_;
+    return f;
+}
+
+// registers or constant behind the wanted components
+void Translator::NoteSource(Flow& f, const Alu& a, int n, bool force_const, uint32_t want) {
+    uint32_t reg = a.Reg(n);
+    if (a.IsReg(n) && !force_const) {
+        if (reg & 64) plain_ = false;
+        for (uint32_t i = 0; i < 4; i++) {
+            uint32_t from = (Bits(a.Swizzle(n), 2 * i, 2) + i) & 3;
+            if (want >> i & 1) f.reads.set((reg & 63) * 4 + from);
+        }
+        return;
+    }
+    int slot = n == 1 ? 0 : (n == 2 ? !a.IsReg(1) : !(a.IsReg(1) && a.IsReg(2)));
+    if (a.ConstRel(slot)) f.constants[0] = f.constants[1] = ~0ull;
+    else f.constants[reg / 128] |= 1ull << (reg / 2 % 64);
+}
+
+// an ALU instruction's vector op and scalar op, a flow each
+void Translator::NoteAlu(const Alu& a, bool vector, bool scalar, uint32_t used, bool const_op) {
+    uint32_t sop = a.ScalarOp();
+    bool exports = a.Export();
+    bool to_position = exports && a.VectorDest() == kExportPosition;
+    if (a.Predicated() || (!exports && (a.VectorDestRel() || a.ScalarDestRel()))) plain_ = false;
+    step_++;
+    auto write = [&](Flow& f, uint32_t reg, uint32_t mask) {
+        f.position = to_position && mask;
+        for (uint32_t i = 0; i < 4 && !exports; i++) {
+            if (mask >> i & 1) f.writes.set((reg & 63) * 4 + i);
+        }
+    };
+    if (vector) {
+        Flow& f = NewFlow();
+        // up to kCndGt per component, the others read all
+        uint32_t want = a.VectorOp() <= kCndGt ? a.VectorMask() : 15;
+        for (uint32_t n = 1; n <= used; n++) NoteSource(f, a, int(n), false, want);
+        write(f, a.VectorDest(), a.VectorMask());
+    }
+    if (!scalar) return;
+    Flow& f = NewFlow();
+    if (ScalarReadsSource(sop)) {
+        // sa: the source's w; sb: x, z or a named register
+        uint32_t sb = used == 3 ? 4 : 1;
+        NoteSource(f, a, 3, const_op, const_op ? 8 : 8 | sb);
+        uint32_t swz = a.Swizzle(3);
+        uint32_t named = (sop & 1) | uint32_t(a.IsReg(3)) << 1 | (swz & 0x3C);
+        if (const_op) f.reads.set(named * 4 + Bits(swz, 0, 2));
+    }
+    f.reads_prev = sop == kAddPrev || sop == kMulPrev || sop == kMulPrev2 || sop == kSubPrev || sop == kRetainPrev;
+    f.writes_prev = sop != kRetainPrev;
+    write(f, a.ScalarDest(), a.ScalarMask());
+}
+
+void Translator::NoteFetch(const Fetch& f) {
+    if (f.Predicated() || f.SrcRel() || f.DstRel() || f.Op() != kVertexFetch) plain_ = false;
+    step_++;
+    Flow& flow = NewFlow();
+    flow.reads.set((f.Src() & 63) * 4 + f.IndexComponent());
+    for (uint32_t i = 0; i < 4; i++) {
+        if (Bits(f.DstSwizzle(), 3 * i, 3) != 7) flow.writes.set((f.Dst() & 63) * 4 + i);
+    }
+}
+
+// walks back from the exports; not plain: keeps all
+void Translator::PositionConstants() {
+    info_.position[0] = info_.constants[0];
+    info_.position[1] = info_.constants[1];
+    if (!plain_) return;
+    std::bitset<256> wanted;
+    bool wants_prev = false;
+    uint64_t position[2] = {};
+    for (size_t end = flows_.size(); end > 0;) {
+        size_t first = end - 1;
+        while (first > 0 && flows_[first - 1].step == flows_[first].step) first--;
+        std::bitset<256> reads;
+        std::bitset<256> written;
+        bool reads_prev = false;
+        bool written_prev = false;
+        for (size_t i = first; i < end; i++) {
+            const Flow& f = flows_[i];
+            bool taken = f.position || (f.writes & wanted).any() || (f.writes_prev && wants_prev);
+            if (!taken) continue;
+            reads |= f.reads;
+            reads_prev = reads_prev || f.reads_prev;
+            if (f.sure) written |= f.writes;
+            written_prev = written_prev || (f.sure && f.writes_prev);
+            position[0] |= f.constants[0];
+            position[1] |= f.constants[1];
+        }
+        wanted = (wanted & ~written) | reads;
+        wants_prev = (wants_prev && !written_prev) || reads_prev;
+        end = first;
+    }
+    info_.position[0] = position[0];
+    info_.position[1] = position[1];
+}
 
 std::string Translator::Reg(uint32_t index, bool rel) const {
     return rel ? F("r[(%u + aL) & 63]", index) : F("r[%u]", index);
@@ -727,6 +904,7 @@ std::string Translator::VectorExpr(const Alu& a) {
     }
 }
 
+// sa, sb: the source's w and x slots, or z
 std::string Translator::ScalarExpr(const Alu& a) {
     switch (a.ScalarOp()) {
         case kAddS: return "sa + sb";
@@ -794,6 +972,7 @@ void Translator::EmitAlu(const Alu& a) {
     bool scalar = sop != kRetainPrev || a.ScalarMask();
     uint32_t used = vector ? VectorOperands(vop) : 0;
     bool const_op = ScalarConstOp(sop);
+    if (!Pixel()) NoteAlu(a, vector, scalar, used, const_op);
     for (int n = 1; n <= 3; n++) {
         bool scalar_reads = n == 3 && scalar && ScalarReadsSource(sop);
         if (uint32_t(n) <= used || scalar_reads) {
@@ -811,7 +990,7 @@ void Translator::EmitAlu(const Alu& a) {
             if (a.Negate(3)) sb = "-" + sb;
             Line("float sb = " + sb + ";");
         } else {
-            Line("float sb = s3.x;");
+            Line(used == 3 ? "float sb = s3.z;" : "float sb = s3.x;");
         }
     }
     if (vector) {
@@ -865,8 +1044,13 @@ void Translator::EmitExport(const Alu& a, bool vector, bool scalar) {
         if (a.VectorMask() & 1) Line(a.ScalarMask() & 1 ? "oDepth = 1;" : "oDepth = vt.x;");
         else if (a.ScalarMask() & 1) Line("oDepth = st;");
         return;
+    } else if (d == kExportAddress) {
+        exports_memory_ = true;
+        target = "g_export_at";
+        NoteExportStream(a);
+    } else if (d >= kExportData && d < kExportData + kExportDataCount) {
+        target = F("g_export_data[%u]", d - kExportData);
     } else {
-        if (d >= kMemExportFirst && d <= kMemExportLast) info_.memexport = true;
         return;
     }
     uint32_t vm = vector ? a.VectorMask() : 0;
@@ -879,6 +1063,14 @@ void Translator::EmitExport(const Alu& a, bool vector, bool scalar) {
         else if (vm & bit) Line(F("%s.%c = vt.%c;", target.c_str(), kComp[i], kComp[i]));
         else if (sm & bit) Line(F("%s.%c = st;", target.c_str(), kComp[i]));
     }
+    if (d >= kExportData && d < kExportData + kExportDataCount) Line(F("Export(%u);", d - kExportData));
+}
+
+// the title writes the address as an index plus its stream's constant
+void Translator::NoteExportStream(const Alu& a) {
+    if (a.VectorOp() != kMulAdd || a.IsReg(3)) return;
+    int slot = !(a.IsReg(1) && a.IsReg(2));
+    if (!a.ConstRel(slot) && info_.export_stream < 0) info_.export_stream = int16_t(a.Reg(3));
 }
 
 // 0-3 component, 4 and 6 zero, 5 one, 7 keeps
@@ -893,6 +1085,7 @@ void Translator::EmitWrite(const std::string& dst, uint32_t swizzle, const char*
 // r0.x holds the vertex index until written
 void Translator::NoteWrite(uint32_t reg, bool rel, bool x) {
     if (rel || (reg == 0 && x)) index_written_ = true;
+    if (rel || reg == 1) corners_written_ = true;
 }
 
 void Translator::EmitVertexFetch(const Fetch& f, uint32_t address) {
@@ -902,11 +1095,19 @@ void Translator::EmitVertexFetch(const Fetch& f, uint32_t address) {
     }
     bool own_index = f.Src() == 0 && !f.SrcRel() && f.IndexComponent() == 0 && !index_written_;
     if (!own_index) info_.fetch_anywhere = true;
+    if (f.Src() == 1 && !f.SrcRel() && !corners_written_) info_.control_points = true;
     uint32_t k = uint32_t(info_.fetches.size());
-    info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst()), !own_index});
+    if (!f.VertexMini()) full_stride_ = f.VertexStride();
+    if (!f.VertexMini()) full_rounded_ = f.IndexRounded();
+    info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst()), !own_index, f.VertexOffset(),
+                             full_stride_, f.VertexFormat()});
+    NoteFetch(f);
     Open(f.Predicated() ? (f.PredCondition() ? "if (p)" : "if (!p)") : "");
     std::string index = Reg(f.Src(), f.SrcRel()) + "." + kComp[f.IndexComponent()];
-    Line(F("float4 fv = VertexFetch(%u, %s);", k, index.c_str()));
+    // an index the shader worked out may hold a fraction
+    if (!own_index && !full_rounded_) index = "floor(" + index + ")";
+    std::string layout = k < layouts_.size() ? F(", 0x%X, 0x%X", layouts_[k].format, layouts_[k].swizzle) : "";
+    Line(F("float4 fv = VertexFetch(%u, %s%s);", k, index.c_str(), layout.c_str()));
     EmitWrite(Reg(f.Dst(), f.DstRel()), f.DstSwizzle(), "fv");
     NoteWrite(f.Dst(), f.DstRel(), Bits(f.DstSwizzle(), 0, 3) != 7);
     Close();
@@ -923,9 +1124,11 @@ uint32_t Translator::Binding(const Fetch& f) {
     auto& list = info_.textures;
     for (uint32_t i = 0; i < list.size(); i++) {
         const TextureBinding& o = list[i];
-        if (o.fetch == b.fetch && o.dimension == b.dimension && o.mag == b.mag && o.min == b.min && o.mip == b.mip &&
-            o.aniso == b.aniso)
-            return i;
+        bool same = o.fetch == b.fetch && o.dimension == b.dimension && o.mag == b.mag && o.min == b.min &&
+                    o.mip == b.mip && o.aniso == b.aniso;
+        if (!same) continue;
+        if (i < 32) info_.taps |= 1u << i;
+        return i;
     }
     list.push_back(b);
     if (Dxbc()) info_.sampler_slots.push_back(DxbcSampler(b));
@@ -942,6 +1145,7 @@ uint8_t Translator::DxbcSampler(const TextureBinding& b) const {
 }
 
 void Translator::EmitTextureFetch(const Fetch& f) {
+    if (!Pixel()) NoteFetch(f);
     uint32_t op = f.Op();
     NoteWrite(f.Dst(), f.DstRel(), Bits(f.DstSwizzle(), 0, 3) != 7);
     std::string src = Reg(f.Src(), f.SrcRel());
@@ -976,9 +1180,14 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         if (Pixel() && planar && t < 32) {
             resolve_fetches_ = true;
             Line(F("float h = (g_resolved_ps >> %u & 1) ? g_resolve_shift : 0;", t));
+            Line("float q = h * g_resolve_centred;");
             if (f.Unnormalized()) Line("uv *= (2 * h + 1) / size;");
             if (ox || oy) Line(F("uv += float2(%d, %d) * 0.5 * (2 * h + 1) / size;", ox, oy));
-            Line(F("uv = (g_point_ps >> %u & 1) ? PointTexel(uv, size, 2 * h + 1) : uv - h / size;", t));
+            // title texel fractions, at the fetch's own point
+            if (op != kGetWeights) {
+                std::string point = F("PointTexel(uv, size, 2 * h + 1, q, g_depth_ps >> %u & 1)", t);
+                Line(F("uv = (g_point_ps >> %u & 1) ? %s : uv - (h - q) / size;", t, point.c_str()));
+            }
             Line(F("uv = (g_resolved_ps >> %u & 1) ? uv : TitleTexel(uv, size);", t));
         } else {
             if (f.Unnormalized() && !cube) Line("uv /= size;");
@@ -990,14 +1199,20 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         std::string at = cube ? "CubeDir(tc)" : "uv";
         std::string smp = Sampler(t);
         std::string fetch;
-        if (op == kGetWeights) {
+        bool title_texels = Pixel() && planar && t < 32;
+        if (op == kGetWeights && title_texels) {
+            fetch = "float4(frac(uv * size / (2 * h + 1) - 0.5), 0, 0)";
+        } else if (op == kGetWeights) {
             fetch = cube ? "float4(frac((tc.xy - 1) * size - 0.5), 0, 0)"
                          : (volume ? "float4(frac(uv * size - 0.5), 0)" : "float4(frac(uv * size - 0.5), 0, 0)");
         } else if (op == kGetCompTexLod) {
             fetch = Pixel() ? F("float4(t%u.CalculateLevelOfDetail(%s, %s), 0, 0, 0)", t, smp.c_str(), at.c_str())
                             : "(float4)0";
         } else if (op == kGetGradients) {
-            fetch = Pixel() ? "float4(ddx(tc.xy), ddy(tc.xy))" : "(float4)0";
+            // x's then y's, per title pixel
+            const char* grad =
+                Barycentric() ? "Gradients(tc.xy)" : "float4(ddx(tc.x), ddy(tc.x), ddx(tc.y), ddy(tc.y))";
+            fetch = Pixel() ? F("%s / g_vpos_scale", grad) : "(float4)0";
         } else if (f.RegisterGradients()) {
             const char* g = cube || volume ? "xyz" : "xy";
             fetch = F("t%u.SampleGrad(%s, %s, grad_h.%s, grad_v.%s)", t, smp.c_str(), at.c_str(), g, g);
@@ -1013,8 +1228,8 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         if (wide) {
             // a branch: a ternary would run both
             Line("float4 ft;");
-            Line(F("[branch] if (g_wide_ps >> %u & 1) ft = WideTap(t%u, %s, uv, size, g_lone%u);", t, t, smp.c_str(), t));
-            if (wide_fetches_[t] < 2) wide_fetches_[t]++;
+            Line(F("[branch] if (g_wide_ps >> %u & 1) ft = WideTap(t%u, %s, uv, size, g_blur_ps >> %u & 1);", t, t,
+                   smp.c_str(), t));
             Line("else ft = " + fetch + ";");
         } else {
             Line("float4 ft = " + fetch + ";");
@@ -1022,8 +1237,10 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
         if (op == kTextureFetch && t < 32) {
             static const char kC[] = "xyzw";
-            Line(F("ft *= ExpScale(%s[%u].%c >> %u & 0xffff);", Pixel() ? "g_ps_exp" : "g_vs_exp", t >> 3,
-                   kC[(t >> 1) & 3], (t & 1) * 16));
+            Line(F("uint fx = %s[%u].%c >> %u & 0xffff;", Pixel() ? "g_ps_exp" : "g_vs_exp", t >> 3, kC[(t >> 1) & 3],
+                   (t & 1) * 16));
+            if (!app::kGame.no_gamma_textures) Line("[branch] if (fx >> 12) ft = Linear(ft, fx >> 12);");
+            Line("ft *= ExpScale(fx);");
         }
         bool flagged = Pixel() && planar && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
         weighted_ = weighted_ || (flagged && op == kGetWeights);
@@ -1044,8 +1261,10 @@ void Translator::EmitTextureFetch(const Fetch& f) {
 void Translator::EmitExec(const Cf& cf) {
     uint32_t op = cf.Op();
     if (op == kCfCondExec || op == kCfCondExecEnd || op == kCfCondExecPredClean || op == kCfCondExecPredCleanEnd) {
+        sure_ = false;
         Open(F("if (BoolConst(%u) == %s)", cf.BoolIndex(), cf.Condition() ? "true" : "false"));
     } else if (op == kCfCondPredExec || op == kCfCondPredExecEnd) {
+        plain_ = false;
         Open(cf.Condition() ? "if (p)" : "if (!p)");
     } else {
         Open("");
@@ -1065,11 +1284,49 @@ void Translator::EmitExec(const Cf& cf) {
             EmitAlu(Alu{w[0], w[1], w[2]});
         }
     }
+    sure_ = true;
     Close();
 }
 
+// no jumps or calls, loops closed by their own end
+bool Structured(const std::vector<Cf>& cfs) {
+    std::vector<uint32_t> open;
+    for (uint32_t i = 0; i < cfs.size(); i++) {
+        const Cf& cf = cfs[i];
+        if (cf.IsExec() && cf.EndsShader()) return open.empty();
+        if (!cf.Branches()) continue;
+        if (cf.Op() == kCfLoopStart) {
+            open.push_back(i);
+            continue;
+        }
+        if (cf.Op() != kCfLoopEnd || open.empty()) return false;
+        const Cf& start = cfs[open.back()];
+        if (cf.Target() != open.back() + 1 || start.Target() != i + 1 || start.LoopId() != cf.LoopId()) return false;
+        open.pop_back();
+    }
+    return open.empty();
+}
+
+void Translator::EmitLoopStart(const Cf& cf) {
+    Open("");
+    Line(F("uint lc = LoopConst(%u);", cf.LoopId()));
+    Line("int outer = aL;");
+    Line("aL = int((lc >> 8) & 255);");
+    Open("[loop] for (uint n = 0; n < (lc & 255); n++)");
+}
+
+void Translator::EmitLoopEnd() {
+    Line("aL += int(lc << 8) >> 24;");
+    Close();
+    Line("aL = outer;");
+    Close();
+}
+
+// real loops: FXC broke them through EmitDispatch
 void Translator::EmitStraight(const std::vector<Cf>& cfs) {
     for (const Cf& cf : cfs) {
+        if (cf.Op() == kCfLoopStart) EmitLoopStart(cf);
+        if (cf.Op() == kCfLoopEnd) EmitLoopEnd();
         if (!cf.IsExec()) continue;
         EmitExec(cf);
         if (cf.EndsShader()) return;
@@ -1187,11 +1444,17 @@ std::string Translator::Head() const {
     std::string s = Dxbc() ? kDxbcPrelude : "";
     s += kPrelude + Hooks().Constants() + kPreludeEnd;
     std::string stage = Pixel() ? kPixelPrelude : kVertexPrelude;
+    if (!Pixel()) stage += std::string(layouts_.empty() ? kAnyLayout : kKnownLayout) + kVertexFetchBody;
     // DXBC has no register spaces
     if (Dxbc() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, F("t%u", kDxbcVertexSlot));
     if (Spirv() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, "t0");
     if (Spirv() && Pixel()) s.replace(s.find("register(b0)"), 12, F("register(b%u)", kSpirvPixelFloats));
     s += stage;
+    if (exports_memory_) {
+        std::string exports = info_.memexport ? kExportPrelude : kNoExportPrelude;
+        if (Dxbc() && info_.memexport) exports.replace(exports.find("u0, space3"), 10, F("u%u", kDxbcExportSlot));
+        s += exports;
+    }
     s += R"(static bool pn;
 static bool pn_set;
 static int a0n;
@@ -1224,17 +1487,24 @@ void CommitAlu() {
 )";
     s += Pixel() ? "float Kill(bool c) { if (c) discard; return c ? 1 : 0; }\n"
                  : "float Kill(bool c) { return c ? 1 : 0; }\n";
-    if (opt_.motion && !Pixel()) s += kMotionPrelude;
+    if (opt_.motion && !Pixel()) {
+        std::string motion = kMotionPrelude;
+        // SPIR-V: the pixel floats in b6, motion in b4 and b5
+        if (Spirv()) {
+            motion.replace(motion.find("register(b5)"), 12, "register(b4)");
+            motion.replace(motion.find("register(b6)"), 12, "register(b5)");
+        }
+        s += motion;
+    }
     if (opt_.sampler_heap) s += F("SamplerState g_samplers[%u] : register(s0, space1);\n", kSamplerHeapSlots);
     for (uint32_t i = 0; i < 32; i++) {
         if (coords_kept_ >> i & 1) s += F("static float3 g_tc%u;\n", i);
     }
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
     if (hooked_) s += Hooks().Helpers();
-    if (resolve_fetches_) s += std::string(kPointTexel) + kWideTap;
-    for (uint32_t i = 0; i < 32; i++) {
-        if (wide_fetches_[i]) s += F("static const bool g_lone%u = %s;\n", i, wide_fetches_[i] == 1 ? "true" : "false");
-    }
+    if (resolve_fetches_) s += std::string(kPointTexel) + kTitleTexel + kWideTap;
+    if (!info_.textures.empty() && !app::kGame.no_gamma_textures) s += kLinear;
+    if (Barycentric()) s += kGradients;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
         uint32_t dim = info_.textures[i].dimension & 3;
@@ -1255,6 +1525,18 @@ const char* kTitleClip = R"(    // VTX_W0_FMT clear: w is given as 1/w
     if (g_vtx_fmt & 1) pos.xy *= pos.w;
     if (g_vtx_fmt & 2) pos.z *= pos.w;
 )";
+
+// weights come in r0 zyx
+const char* kPatchInput = R"(void PatchInput(uint id) {
+    uint4 corners = g_vfetch[kPatchFetch];
+    uint segments = max(corners.w, 1);
+    uint second = id & 31;
+    uint third = id >> 5 & 31;
+    r[0] = float4(float3(third, second, segments - second - third) / segments, 0);
+    r[1] = float4(g_vertices.Load3(corners.x + (id >> 10) * corners.y), 0);
+}
+)";
+static_assert(kPatchStepBits == 5 && kPatchShift == 10);
 
 const char* kMotionOut = R"(    v.cur = HostClip(title);
     v.prev = g_prev == 2 ? HostClip(mul(title, g_reproject)) : 0;
@@ -1292,15 +1574,19 @@ static const float2 kCorners[6] = {float2(-1, 1), float2(1, 1), float2(-1, -1),
                                     float2(-1, -1), float2(1, 1), float2(1, -1)};
 )";
     if (motion) s += "\nfloat4 TitleClip(float4 pos) {\n" + title_clip + "    return pos;\n}\n";
+    if (info_.control_points) {
+        s += F("\nstatic const uint kPatchFetch = %zu;\n", info_.fetches.size() - 1) + kPatchInput;
+    }
     s += R"(
 VOut main(uint id : SV_VertexID) {
     // a point's index carries its corner in the low 3 bits
     uint corner = g_points ? id & 7 : 0;
     if (g_points) id >>= 3;
-    // SV_VertexID leaves out the draw's base vertex
-    r[0].x = float(int(id) + g_base_vertex);
-    Run();
 )";
+    s += info_.control_points ? "    PatchInput(id);\n"
+                              : "    // SV_VertexID leaves out the draw's base vertex\n"
+                                "    r[0].x = float(int(id) + g_base_vertex);\n";
+    s += "    Run();\n";
     s += motion ? "    float4 pos = TitleClip(o_pos);\n" : "    float4 pos = o_pos;\n" + title_clip;
     s += R"(    VOut v;
     v.clip0 = float4(dot(pos, g_clip[0]), dot(pos, g_clip[1]), dot(pos, g_clip[2]), dot(pos, g_clip[3]));
@@ -1308,6 +1594,12 @@ VOut main(uint id : SV_VertexID) {
 )";
     if (motion) s += "    float4 title = pos;\n";
     s += R"(    pos.xyz = pos.xyz * g_ndc_scale.xyz + g_ndc_offset.xyz * pos.w;
+    // the console fills whole pixels from an edge through their centres: a screen vertex there moves half a title
+    // pixel up and left, onto their edge
+    if (g_snap_centres && pos.w == 1) {
+        float2 at = (pos.xy * float2(1, -1) + 1) / g_point_ndc;
+        pos.xy -= step(abs(frac(at) - 0.5), 1.0 / 256) * float2(0.5, -0.5) * g_point_ndc;
+    }
     v.sprite = 0;
     if (g_points) {
         float2 size = )" + std::string(info_.writes_point_size ? "clamp(o_pts.x, g_point_limit.x, g_point_limit.y)"
@@ -1328,18 +1620,24 @@ VOut main(uint id : SV_VertexID) {
         s += F("    { uint link = g_vs_link.%c >> %u & 255; v.o[%u] = %s; }\n", kC[k >> 2], (k & 3) * 8, k,
                pick.c_str());
     }
-    if (motion) s += kMotionOut;
+    if (motion) {
+        std::string out = kMotionOut;
+        if (info_.control_points) out.replace(out.find("RunPrev();"), 10, "PatchInput(id);\n        RunPrev();");
+        s += out;
+    }
     return s + "    return v;\n}\n";
 }
 
 std::string Translator::Entry() const {
     if (!Pixel()) return VertexEntry();
-    std::string s = R"(
-struct PIn {
-    float4 pos : SV_Position;
-    float4 v[16] : TEXCOORD0;
-    float2 sprite : TEXCOORD16;
-)";
+    std::string s = "\nstruct PIn {\n    float4 pos : SV_Position;\n";
+    if (Barycentric()) {
+        for (uint32_t k = 0; k < 16; k++) s += F("    nointerpolation float4 v%u : TEXCOORD%u;\n", k, k);
+        s += "    float3 bary : SV_Barycentrics;\n";
+    } else {
+        s += "    float4 v[16] : TEXCOORD0;\n";
+    }
+    s += "    float2 sprite : TEXCOORD16;\n";
     if (opt_.motion) s += "    float4 cur : TEXCOORD17;\n    float4 prev : TEXCOORD18;\n";
     s += R"(    bool front : SV_IsFrontFace;
 };
@@ -1355,14 +1653,32 @@ struct POut {
     s += R"(};
 
 POut main(PIn i) {
-    [unroll] for (uint k = 0; k < 16; k++) r[k] = i.v[k];
+)";
+    if (Barycentric()) {
+        for (uint32_t k = 0; k < 16; k++) {
+            s += F("    {\n        float4 v = GetAttributeAtVertex(i.v%u, 0);\n", k);
+            s += F("        float4 d1 = GetAttributeAtVertex(i.v%u, 1) - v;\n", k);
+            s += F("        float4 d2 = GetAttributeAtVertex(i.v%u, 2) - v;\n", k);
+            s += F("        r[%u] = g_in[%u] = v + i.bary.y * d1 + i.bary.z * d2;\n", k, k);
+            s += F("        g_dx[%u] = ddx_fine(i.bary.y) * d1 + ddx_fine(i.bary.z) * d2;\n", k);
+            s += F("        g_dy[%u] = ddy_fine(i.bary.y) * d1 + ddy_fine(i.bary.z) * d2;\n    }\n", k);
+        }
+        s += "    if (g_input_shift != 0) {\n";
+        s += "        [unroll] for (uint k = 0; k < 16; k++) r[k] -= (g_dx[k] + g_dy[k]) * g_input_shift;\n    }\n";
+    } else {
+        s += R"(    [unroll] for (uint k = 0; k < 16; k++) r[k] = i.v[k];
     if (g_input_shift != 0) {
         [unroll] for (uint k = 0; k < 16; k++) r[k] -= (ddx_fine(i.v[k]) + ddy_fine(i.v[k])) * g_input_shift;
     }
 )";
-    // VPOS whole pixels, VFACE in the sign of x
+    }
+    // VPOS in title pixels, VFACE in the sign of x
     if (opt_.vpos_reg >= 0) {
         s += "    float2 vpos = floor(i.pos.xy * g_vpos_scale);\n";
+        // a memory export's index comes from whole title pixels
+        if (!info_.memexport) {
+            s += "    if (g_vpos_scale < 1) vpos = max((floor(i.pos.xy) + 0.5) * g_vpos_scale - 0.5, 0);\n";
+        }
         s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, i.sprite);\n", opt_.vpos_reg & 63);
     }
     if (hooked_ || resolve_fetches_) s += "    g_pixel = i.pos.xy;\n";
@@ -1385,7 +1701,11 @@ POut main(PIn i) {
     }
     s += "    POut o;\n";
     for (uint32_t i = 0; i < kColorTargets; i++) {
-        if (info_.exports >> i & 1) s += F("    o.c%u = oC[%u];\n", i, i);
+        if (!(info_.exports >> i & 1)) continue;
+        s += F("    o.c%u = oC[%u] * exp2(g_color_exp[%u]);\n", i, i, i);
+        // 7e3 floats end at 31.875 and their alpha is 2 bits of 0 to 1
+        s += F("    if (g_float10 >> %u & 1) o.c%u = float4(clamp(o.c%u.rgb, 0, 31.875), saturate(o.c%u.a));\n", i, i,
+               i, i);
     }
     if (info_.writes_depth) s += opt_.title_depth ? "    o.depth = oDepth;\n" : "    o.depth = 1 - oDepth;\n";
     if (!info_.exports && !info_.writes_depth) s += "    o.c0 = 0;\n";
@@ -1398,9 +1718,14 @@ std::string Translator::Translate() {
     std::vector<Cf> cfs = ParseControlFlow(code_, dwords_);
     bool branches = std::any_of(cfs.begin(), cfs.end(), [](const Cf& cf) { return cf.Branches(); });
     indent_ = 1;
-    if (branches) EmitDispatch(cfs);
-    else EmitStraight(cfs);
+    if (Structured(cfs)) EmitStraight(cfs);
+    else EmitDispatch(cfs);
+    if (branches) plain_ = false;
+    if (!Pixel()) PositionConstants();
     info_.kills = body_.find("Kill(") != std::string::npos;
+    info_.memexport = exports_memory_ && info_.export_stream >= 0;
+    if (exports_memory_ && !info_.memexport) info_.unknown++;
+    if (info_.control_points) info_.fetches.push_back({UINT16_MAX, 0, 0, true});
     std::string prev = opt_.motion && !Pixel() ? "\nvoid RunPrev() {\n" + PrevBody(body_) + "}\n" : "";
     return Head() + "\nvoid Run() {\n" + body_ + "}\n" + prev + Entry();
 }
@@ -1408,9 +1733,12 @@ std::string Translator::Translate() {
 }  // namespace
 
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
-                            ShaderInfo& info, ShaderTarget target) {
+                            ShaderInfo& info, ShaderTarget target, const FetchLayouts& layouts) {
     info = {};
-    return Translator(stage, code, dwords, opt, info, target).Translate();
+    std::string hlsl = Translator(stage, code, dwords, opt, info, target, layouts).Translate();
+    if (!opt.variant) return hlsl;
+    return stage == ShaderStage::Vertex ? Hooks().Vertex(std::move(hlsl), opt.variant)
+                                        : Hooks().Pixel(std::move(hlsl), opt.variant);
 }
 
 FirstFetch FindFirstFetch(const uint32_t* code, size_t dwords) {
@@ -1433,6 +1761,7 @@ void ClearRuntimeOptions(ShaderOptions& o) {
     for (uint32_t i = 0; i < 16; i++) o.export_map[i] = uint8_t(i);
     std::fill(std::begin(o.exp_adjust), std::end(o.exp_adjust), int8_t(0));
     std::fill(std::begin(o.exp_mask), std::end(o.exp_mask), uint8_t(0));
+    std::fill(std::begin(o.gamma), std::end(o.gamma), uint8_t(0));
 }
 
 void RuntimeOptions::Take(ShaderOptions& vs, ShaderOptions* ps) {
@@ -1448,7 +1777,9 @@ void RuntimeOptions::Take(ShaderOptions& vs, ShaderOptions* ps) {
             uint32_t v = 0;
             for (uint32_t h = 0; h < 2; h++) {
                 uint32_t t = i * 2 + h;
-                if (o.exp_adjust[t] && o.exp_mask[t]) v |= (uint32_t(uint8_t(o.exp_adjust[t])) | (o.exp_mask[t] & 15u) << 8) << (16 * h);
+                uint32_t e = (o.gamma[t] & 15u) << 12;
+                if (o.exp_adjust[t] && o.exp_mask[t]) e |= uint8_t(o.exp_adjust[t]) | (o.exp_mask[t] & 15u) << 8;
+                v |= e << (16 * h);
             }
             out[i] = v;
         }

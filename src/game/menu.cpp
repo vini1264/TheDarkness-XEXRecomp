@@ -135,7 +135,7 @@ bool RuntimeSettings() {
         if (ImGui::BeginCombo("Monitor", current >= 0 ? app::MonitorName(monitors[current]).c_str() : "")) {
             for (int i = 0; i < int(monitors.size()); i++) {
                 if (ImGui::Selectable(app::MonitorName(monitors[i]).c_str(), i == current) && i != current) {
-                    s.monitor = monitors[i].number;
+                    s.monitor = monitors[i].device;
                     app::ApplyDisplay();
                     changed = true;
                 }
@@ -172,6 +172,13 @@ bool RuntimeSettings() {
         }
         ImGui::SetItemTooltip("Desktop is the monitor's own; the others are the sizes it has display modes for");
         changed |= ImGui::Checkbox("VSync", &s.vsync);
+        const bool hdr = gpu::HdrOn();
+        ImGui::BeginDisabled(!hdr);
+        changed |= ImGui::Checkbox("HDR", &s.hdr_output);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ForTooltip))
+            ImGui::SetTooltip("%s", hdr ? "Brighter highlights, up to the monitor's peak"
+                                        : "Needs an HDR monitor with HDR turned on in Windows' display settings");
         static const uint32_t kCaps[] = {30, 60, 120, 144, app::kFpsCapRefresh, app::kFpsCapVrr, 0};
         static const char* const kCapNames[] = {"30", "60", "120", "144", "Monitor refresh rate",
                                                 "Under monitor refresh rate (G-Sync, FreeSync)", "Unlimited"};
@@ -330,14 +337,14 @@ void Ui(double fps) {
         {
             uint32_t& language = app::Get().language;
             const char* shown = "System language";
-            for (const app::GameLanguage& l : app::Languages())
+            for (const app::GameLanguage& l : app::LanguageFiles())
                 if (l.id == language) shown = l.name;
             if (ImGui::BeginCombo("Language", shown)) {
                 if (ImGui::Selectable("System language", language == 0)) {
                     language = 0;
                     changed = true;
                 }
-                for (const app::GameLanguage& l : app::Languages()) {
+                for (const app::GameLanguage& l : app::LanguageFiles()) {
                     if (ImGui::Selectable(l.name, l.id == language)) {
                         language = l.id;
                         changed = true;

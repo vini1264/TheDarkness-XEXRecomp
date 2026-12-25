@@ -45,6 +45,8 @@ Device_RingSegment = 0x34C8
 Device_RingSegmentStart = 0x34D8
 # vertical blank (interrupt handler 825D3BA0): callback, count, count at the swap wait's end, swap wait, swaps
 Device_Vblank = 0x3B28
+# the present interval: Reset 825E2018 copies the present parameters, this 0x34 into them
+Device_PresentInterval = 0x33B8
 # predicated tiling (BeginTiling 825D9368, EndTiling 825D9778, SetPredication 825D91E0): flags byte and its tiling
 # bit, tile count, tile rects (16 bytes each) and their top left aligned to 32 (8 bytes each); SetViewport 825CFD70
 # sizes to the extent (x then y) while the targets equal those saved at BeginTiling (the first target, then colour 0
@@ -89,11 +91,6 @@ VertexShader_Code = 0x30
 XAudio_SourcePcm8 = 2
 XAudio_SourceFloat = 0
 XAudio_SourceXma = 4
-# source voice init: packet done callback and its context (8260E3C8, part ctor 826062C8, done 825FF698), the
-# packet's context (SubmitPacket body 82605468)
-XAudio_SourceDoneCallback = 0x50
-XAudio_SourceDoneContext = 0x58
-XAudio_PacketContext = 0x54
 
 # voices as guest objects: vtable slots read from the wrappers 82604500 to 82604A88, the source part at +0x4C
 XAudio_VoiceSourcePart = 0x4C

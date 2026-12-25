@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <chrono>
+#include <iterator>
+#include <optional>
 #include <queue>
 #include <thread>
 
@@ -8,7 +10,11 @@
 namespace kernel {
 
 struct Waiter {
+    const std::vector<ObjectRef>& objs;
+    bool wait_all;
+    uint32_t me;
     std::condition_variable cv;
+    std::optional<uint32_t> result;  // set when a pulse ended the wait
 };
 
 namespace {
@@ -60,11 +66,10 @@ static void Wake(Object& o) {
 
 // under the dispatcher lock
 struct Queued {
-    const std::vector<ObjectRef>& objs;
     Waiter w;
     bool on = false;
     void Add() {
-        for (auto& o : objs) {
+        for (auto& o : w.objs) {
             if (o) o->waiters.push_back(&w);
         }
         g_waiters.push_back(&w);
@@ -72,7 +77,7 @@ struct Queued {
     }
     void Remove() {
         if (!on) return;
-        for (auto& o : objs) {
+        for (auto& o : w.objs) {
             if (o) std::erase(o->waiters, &w);
         }
         std::erase(g_waiters, &w);
@@ -233,6 +238,20 @@ int64_t ToDeadline(int64_t due) {
     return now + std::max<int64_t>(rel, 0) * 100;
 }
 
+// a satisfied wait uses up the signals
+static std::optional<uint32_t> Take(const std::vector<ObjectRef>& objs, bool wait_all, uint32_t me) {
+    auto ready = [&](const ObjectRef& o) { return o && Satisfied(*o, me); };
+    if (wait_all) {
+        if (!std::all_of(objs.begin(), objs.end(), ready)) return std::nullopt;
+        for (auto& o : objs) Consume(*o, me);
+        return kWait0;
+    }
+    auto first = std::find_if(objs.begin(), objs.end(), ready);
+    if (first == objs.end()) return std::nullopt;
+    Consume(**first, me);
+    return kWait0 + uint32_t(first - objs.begin());
+}
+
 static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {
     using namespace std::chrono;
     Thread* self = Current();
@@ -240,22 +259,10 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
     bool infinite = timeout == INT64_MAX;
     int64_t deadline = infinite ? 0 : ToDeadline(timeout);
     std::unique_lock<std::mutex> lock(g_dispatch);
-    Queued queued{objs};
+    Queued queued{{objs, wait_all, me}};
     for (;;) {
-        if (wait_all) {
-            auto ready = [&](const ObjectRef& o) { return o && Satisfied(*o, me); };
-            bool all = std::all_of(objs.begin(), objs.end(), ready);
-            if (all) {
-                for (auto& o : objs) Consume(*o, me);
-                return kWait0;
-            }
-        } else {
-            for (size_t i = 0; i < objs.size(); i++)
-                if (objs[i] && Satisfied(*objs[i], me)) {
-                    Consume(*objs[i], me);
-                    return kWait0 + uint32_t(i);
-                }
-        }
+        if (queued.w.result) return *queued.w.result;
+        if (auto result = Take(objs, wait_all, me)) return *result;
         if (alertable && self) {
             bool pending;
             {
@@ -282,6 +289,16 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
     }
 }
 
+std::vector<ObjectRef> WaitsOn(const Thread& t) {
+    std::lock_guard<std::mutex> lock(g_dispatch);
+    std::vector<ObjectRef> out;
+    for (const Waiter* w : g_waiters) {
+        if (w->me != t.id) continue;
+        std::copy_if(w->objs.begin(), w->objs.end(), std::back_inserter(out), [](const ObjectRef& o) { return !!o; });
+    }
+    return out;
+}
+
 uint32_t Wait(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {
     SuspendPoint();
     uint32_t r = WaitFor(objs, wait_all, timeout, alertable);
@@ -300,6 +317,20 @@ int32_t SetEvent(Object& o) {
 int32_t ResetEvent(Object& o) {
     std::lock_guard<std::mutex> lock(g_dispatch);
     int32_t old = o.signal;
+    SetSignal(o, 0);
+    return old;
+}
+
+int32_t PulseEvent(Object& o) {
+    std::lock_guard<std::mutex> lock(g_dispatch);
+    int32_t old = o.signal;
+    SetSignal(o, 1);
+    for (Waiter* w : o.waiters) {
+        if (o.signal == 0) break;
+        if (w->result) continue;
+        w->result = Take(w->objs, w->wait_all, w->me);
+        if (w->result) w->cv.notify_one();
+    }
     SetSignal(o, 0);
     return old;
 }
@@ -382,6 +413,15 @@ void RunDpcs(PPCContext& ctx) {
         uint32_t context = R32(dpc + kDpcContext);
         if (routine) CallGuest(ctx, routine, {dpc, context, d[1], d[2]});
     }
+}
+
+void InitDpc(uint32_t dpc, uint32_t routine, uint32_t context) {
+    constexpr uint8_t kDpcObject = 19;
+    constexpr uint32_t kDpcBytes = 0x1C;
+    std::memset(HostPtr(dpc), 0, kDpcBytes);
+    W16(dpc, kDpcObject);
+    W32(dpc + kDpcRoutine, routine);
+    W32(dpc + kDpcContext, context);
 }
 
 void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2) {

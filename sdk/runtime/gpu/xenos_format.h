@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 #include <cstdint>
 #include <vector>
 
@@ -89,7 +90,7 @@ struct TextureFetch {
     uint32_t width = 1;
     uint32_t height = 1;
     uint32_t depth = 1;
-    uint32_t pitch = 0;  // multiple of 32
+    uint32_t pitch = 0;   // multiple of 32
     uint8_t swizzle[4] = {0, 1, 2, 3};  // 0-3 component, 4 zero, 5 one
     Sign sign[4] = {};
     uint32_t mip_min = 0;
@@ -159,7 +160,31 @@ const FormatInfo& Info(TexFormat f);
 
 void SwapEndian(uint8_t* p, size_t n, Endian e);
 
-uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch, uint32_t log2_bytes);
+// to 20e4, cut toward zero; inline, called per texel
+inline uint32_t Depth24FloatBits(float d) {
+    if (!(d > 0)) return 0;
+    if (d >= 2) return 0xFFFFFF;
+    uint32_t bits = std::bit_cast<uint32_t>(d);
+    int e = int(bits >> 23) - 112;
+    // below 2^-14 the exponent is 0 and the mantissa counts steps of 2^-34
+    if (e <= 0) return uint32_t(d * 17179869184.0f);
+    return uint32_t(e) << 20 | (bits >> 3 & 0xFFFFF);
+}
+
+// a depth buffer's resolve as a texture
+inline bool IsDepthFormat(TexFormat f) { return f == TexFormat::k_24_8 || f == TexFormat::k_24_8_FLOAT; }
+
+// 32x32 block macro tiles of 8x2 micro tiles
+inline uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch, uint32_t log2_bytes) {
+    uint32_t aligned = (pitch + 31) & ~31u;
+    uint32_t macro = ((x >> 5) + (y >> 5) * (aligned >> 5)) << (log2_bytes + 7);
+    uint32_t micro = ((x & 7) + ((y & 6) << 2)) << log2_bytes;
+    uint32_t offset = macro + ((micro & ~15u) << 1) + (micro & 15) + ((y & 8) << (3 + log2_bytes)) + ((y & 1) << 4);
+    uint32_t bank_pipe = (((y & 8) >> 2) + (x >> 3)) & 3;
+    uint32_t bytes = ((offset & ~511u) << 3) + ((offset & 448) << 2) + (offset & 63);
+    bytes += ((y & 16) << 7) + (bank_pipe << 6);
+    return bytes >> log2_bytes;
+}
 uint32_t TiledOffset3D(uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint32_t height, uint32_t log2_bytes);
 
 struct Level {
@@ -169,12 +194,15 @@ struct Level {
     uint32_t rows_blocks;
     uint32_t address;
     uint32_t face_stride;
-    uint32_t x = 0;
+    uint32_t bytes;        // a face or slice spans
+    uint32_t x = 0;  // blocks in from the address, for a level in the packed mip tail
     uint32_t y = 0;
 };
 
-// the packed tail is left to the levels above (MaxLOD)
+// level 0 and its mips, the packed tail's included
 std::vector<Level> Levels(const TextureFetch& t);
+// packed tail bytes cut to the last block read; slow
+std::vector<Level> TrimTail(const TextureFetch& t, std::vector<Level> levels);
 
 void LoadLevel(const uint8_t* guest, const TextureFetch& t, const Level& l, uint32_t slice, std::vector<uint8_t>& out,
                uint32_t& row_pitch);

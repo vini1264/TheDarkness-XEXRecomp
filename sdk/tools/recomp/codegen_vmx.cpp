@@ -191,6 +191,8 @@ constexpr VecOp kVecOps[] = {
     {Op::vpkuwus128, "ppc_vpkuwus(A, B)", Form::Std128, Rec::None},
     {Op::vupkhsb128, "ppc_vupkhsb(B)", Form::Std128, Rec::None},
     {Op::vupklsb128, "ppc_vupklsb(B)", Form::Std128, Rec::None},
+    {Op::vupkhsh128, "ppc_vupkhsh(B)", Form::Std128, Rec::None},
+    {Op::vupklsh128, "ppc_vupklsh(B)", Form::Std128, Rec::None},
     {Op::vrefp128, "ppc_vrefp(B)", Form::Std128, Rec::None},
     {Op::vrsqrtefp128, "ppc_vrsqrtefp(B)", Form::Std128, Rec::None},
     {Op::vexptefp128, "ppc_vexptefp(B)", Form::Std128, Rec::None},

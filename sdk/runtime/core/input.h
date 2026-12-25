@@ -40,6 +40,7 @@ bool AnyConnected();
 bool PadConnected(int slot);  // slot 0-3
 Pad Poll(int port);
 int KeyboardPort();  // -1 none
+int ControllerSlot(uint32_t sdl_id);  // the slot an SDL joystick id holds, -1 for none
 void Rumble(int port, uint16_t left, uint16_t right);
 
 enum KeyFlag : uint16_t { kKeyDown = 0x1, kKeyUp = 0x2, kKeyRepeat = 0x4 };

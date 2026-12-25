@@ -12,7 +12,7 @@
 #include "gpu/shader_object.h"
 #include "gpu/shaders.h"
 
-// Recipes: pipelines the title drew with, rebuilt ahead on the next start
+// Recipes: pipelines rebuilt ahead on the next start
 namespace gpu {
 
 struct RecipeState {

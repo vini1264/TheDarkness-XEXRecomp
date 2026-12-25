@@ -29,7 +29,6 @@ constexpr uint32_t kOffsetMask = 0x03FFFFFF;
 constexpr uint32_t kPacketBits = audio::XmaDecoder::kPacketBytes * 8;
 constexpr uint32_t kBlockBytes = 256;
 constexpr uint32_t kSubframeSamples = 128;
-constexpr uint32_t kLateSamples = 192;  // FFmpeg's delay over the console's decoder
 constexpr uint32_t kLoopForever = 255;
 constexpr uint32_t kSampleRates[] = {24000, 32000, 44100, 48000};
 
@@ -115,7 +114,7 @@ void Run(uint32_t ctx, Hardware& h) {
         h.channels = channels;
         h.pcm.clear();
         h.pcm_at = 0;
-        h.late = size_t(kLateSamples) * channels;
+        h.late = size_t(audio::XmaDecoder::kLate) * channels;
     }
     uint32_t blocks = (d0 >> 22) & 31;
     uint32_t output = Virtual(R32(ctx + 28));

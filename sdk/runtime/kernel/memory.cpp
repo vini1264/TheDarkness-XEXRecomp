@@ -9,7 +9,6 @@
 
 #include "core/log.h"
 
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -17,10 +16,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 
 namespace mem {
 
@@ -41,16 +36,11 @@ constexpr uint32_t kStatusMemoryNotAllocated = 0xC00000A0;
 
 uint8_t* Base() { return g_base; }
 
-#ifdef _WIN32
 static HANDLE g_ram;
 void* PhysicalMapping() { return g_ram; }
-#else
-void* PhysicalMapping() { return nullptr; }
-#endif
 
 bool InPhysical(uint32_t va) { return va >= kPhysical64k; }
 
-#ifdef _WIN32
 static bool MapWindowEnd(uint8_t* w, uint64_t size, HANDLE ram) {
     HMODULE kernel = GetModuleHandleW(L"kernelbase.dll");
     auto alloc2 = reinterpret_cast<decltype(&VirtualAlloc2)>(GetProcAddress(kernel, "VirtualAlloc2"));
@@ -86,7 +76,6 @@ static bool CommitPhysical(uint32_t pa, uint32_t size) {
     return VirtualAlloc(g_base + kPhysical64k + pa, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 }
 
-// committed whole for GPU heaps; RAM used only once written
 static uint8_t* Reserve() {
     HANDLE ram = g_ram = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT, 0, kPhysicalSize,
                                     nullptr);
@@ -102,33 +91,8 @@ static uint8_t* Reserve() {
     }
     return nullptr;
 }
-#else
-static bool CommitPhysical(uint32_t, uint32_t) { return true; }
 
-static uint8_t* Reserve() {
-    void* p = mmap(reinterpret_cast<void*>(0x100000000ull - kEdge), kSpace + 2 * kEdge, PROT_NONE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) return nullptr;
-    auto* b = static_cast<uint8_t*>(p) + kEdge;
-    int fd = memfd_create("ram", 0);
-    if (fd < 0 || ftruncate(fd, kPhysicalSize)) return nullptr;
-    const int64_t views[][3] = {{kPhysical64k, kPhysicalSize, 0},
-                                {kPhysical16m, kPhysicalSize, 0},
-                                {kPhysical4k, kPhysicalSize - kPage, kPage},
-                                {kPhysical4k + kPhysicalSize - kPage, kPage, 0},
-                                {-int64_t(kEdge), kEdge - kPage, kPhysicalSize - kEdge + kPage},
-                                {-int64_t(kPage), kPage, 0}};
-    for (const auto& v : views) {
-        void* at = mmap(b + v[0], size_t(v[1]), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, off_t(v[2]));
-        if (at == MAP_FAILED) return nullptr;
-    }
-    return b;
-}
-#endif
-
-#ifdef _WIN32
 static LONG CALLBACK OnWatchedWrite(EXCEPTION_POINTERS* e);
-#endif
 
 bool Init() {
     g_base = Reserve();
@@ -136,9 +100,7 @@ bool Init() {
         LOGE("memory: could not reserve the 4 GB guest space");
         return false;
     }
-#ifdef _WIN32
     AddVectoredExceptionHandler(1, OnWatchedWrite);
-#endif
     LOGR("memory: guest space at %p", static_cast<void*>(g_base));
     return true;
 }
@@ -151,11 +113,7 @@ bool Commit(uint32_t va, uint32_t size) {
     uint32_t first = va & ~(kPage - 1);
     uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-#ifdef _WIN32
     bool ok = VirtualAlloc(g_base + first, size_t(end - first), MEM_COMMIT, PAGE_READWRITE) != nullptr;
-#else
-    bool ok = mprotect(g_base + first, size_t(end - first), PROT_READ | PROT_WRITE) == 0;
-#endif
     if (!ok) {
         LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
         return false;
@@ -169,18 +127,28 @@ void Decommit(uint32_t va, uint32_t size) {
     uint32_t first = va & ~(kPage - 1);
     uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-#ifdef _WIN32
     VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT);
-#else
-    madvise(g_base + first, size_t(end - first), MADV_DONTNEED);
-    mprotect(g_base + first, size_t(end - first), PROT_NONE);
-#endif
     for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;
 }
 
 bool IsCommitted(uint32_t va) {
     if (InPhysical(va)) return g_physical_committed[PhysicalFromVirtual(va) >> 12] != 0;
     return g_committed[va >> 12] != 0;
+}
+
+void EachCommitted(const std::function<void(uint32_t va, uint32_t size)>& run) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    constexpr uint32_t kEnd = kPhysical64k + kPhysicalSize;
+    uint32_t first = 0;
+    for (uint32_t va = kPage; va <= kEnd; va += kPage) {
+        bool on = va < kEnd && IsCommitted(va);
+        if (on && !first) first = va;
+        // a run ends where the windows start, as nothing maps across
+        if (first && (!on || va == kPhysical64k)) {
+            if (va > first) run(first, va - first);
+            first = on ? va : 0;
+        }
+    }
 }
 
 class Ranges {
@@ -336,6 +304,17 @@ void ReserveImage(uint32_t base, uint32_t size) {
     Commit(b, e - b);
 }
 
+void ReleaseImage(uint32_t base) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    auto it = g_reserved.find(base & ~(kLargePage - 1));
+    if (it == g_reserved.end()) return;
+    uint32_t start = it->first;
+    uint32_t size = it->second.size;
+    MarkCommitted(it->second, start, start, start + size, 0);
+    g_reserved.erase(it);
+    Decommit(start, size);
+}
+
 static Reservation* FindReservation(uint32_t addr, uint32_t* start) {
     auto it = g_reserved.upper_bound(addr);
     if (it == g_reserved.begin()) return nullptr;
@@ -450,6 +429,15 @@ bool QueryVirtual(uint32_t addr, RegionInfo& out) {
     return true;
 }
 
+uint32_t QueryProtect(uint32_t va) {
+    constexpr uint32_t kReadWrite = 4;
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!IsCommitted(va)) return 0;
+    uint32_t start;
+    const Reservation* r = FindReservation(va, &start);
+    return r ? r->protect : kReadWrite;
+}
+
 static uint32_t PhysicalPage(uint32_t protect) {
     if (protect & kMem16mbPages) return k16mbPage;
     if (protect & kMemLargePages) return kLargePage;
@@ -549,6 +537,11 @@ static std::mutex g_watch_lock;
 static std::vector<uint8_t> g_watched(kPhysicalSize / kPage, 0);
 static std::vector<std::atomic<uint32_t>> g_page_writes(kPhysicalSize / kPage);
 static std::atomic<uint64_t> g_writes{0};
+static std::vector<uint64_t> g_hold(kPhysicalSize / kPage, 0);  // under g_watch_lock
+static void (*g_hold_wait)(uint64_t) = nullptr;
+constexpr uint32_t kRewritesHeld = 8;  // a page written more often stays open, its readers copy it
+
+void SetHoldWait(void (*wait)(uint64_t until)) { g_hold_wait = wait; }
 
 uint64_t Writes() { return g_writes.load(std::memory_order_acquire); }
 
@@ -559,7 +552,6 @@ uint64_t WriteSum(uint32_t pa, uint32_t size) {
     return sum;
 }
 
-#ifdef _WIN32
 static void ProtectEdge(uint32_t page, uint32_t count, DWORD protect) {
     DWORD old;
     for (uint32_t p = page; p < page + count; p++) {
@@ -583,9 +575,20 @@ static void ProtectPages(uint32_t page, uint32_t count, DWORD protect) {
     if (count > 1) VirtualProtect(g_base + kPhysical4k, bytes - kPage, protect, &old);
 }
 
+// with g_watch_lock held, dropped while waiting
+static void WaitHold(std::unique_lock<std::mutex>& lock, uint32_t page) {
+    while (uint64_t until = g_hold[page]) {
+        lock.unlock();
+        g_hold_wait(until);
+        lock.lock();
+        if (g_hold[page] <= until) return;
+    }
+}
+
 static void Open(uint32_t page) {
     ProtectPages(page, 1, PAGE_READWRITE);
     g_watched[page] = 0;
+    g_hold[page] = 0;
     g_page_writes[page].fetch_add(1);
     g_writes.fetch_add(1, std::memory_order_release);
 }
@@ -602,7 +605,8 @@ static LONG CALLBACK OnWatchedWrite(EXCEPTION_POINTERS* e) {
     if (at < base && at >= base - kEdge) va = kSpace - (base - at);
     if (va < kPhysical64k || va >= kSpace) return EXCEPTION_CONTINUE_SEARCH;
     uint32_t page = PhysicalFromVirtual(uint32_t(va)) / kPage;
-    std::lock_guard<std::mutex> lock(g_watch_lock);
+    std::unique_lock<std::mutex> lock(g_watch_lock);
+    if (g_watched[page]) WaitHold(lock, page);
     if (g_watched[page]) {
         Open(page);
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -635,16 +639,40 @@ bool Watch(uint32_t pa, uint32_t size) {
 void Unwatch(uint32_t va, uint32_t size) {
     if (!size || !InPhysical(va)) return;
     uint64_t end = std::min<uint64_t>(uint64_t(va) + size, kSpace);
-    std::lock_guard<std::mutex> lock(g_watch_lock);
+    std::unique_lock<std::mutex> lock(g_watch_lock);
     for (uint64_t at = va & ~(kPage - 1); at < end; at += kPage) {
         uint32_t page = PhysicalFromVirtual(uint32_t(at)) / kPage;
+        if (g_watched[page]) WaitHold(lock, page);
         if (g_watched[page]) Open(page);
     }
 }
-#else
-bool Watch(uint32_t, uint32_t) { return false; }
-void Unwatch(uint32_t, uint32_t) {}
-#endif
+
+bool Hold(uint32_t pa, uint32_t size, uint64_t until) {
+    uint64_t end = uint64_t(pa) + size;
+    if (!g_hold_wait || !size || end > kPhysicalSize) return false;
+    uint32_t first = pa / kPage;
+    uint32_t last = uint32_t((end + kPage - 1) / kPage);
+    std::lock_guard<std::mutex> lock(g_watch_lock);
+    bool quiet = true;
+    for (uint32_t p = first; p < last && quiet; p++) quiet = g_watched[p] != 0;
+    if (quiet) {
+        for (uint32_t p = first; p < last; p++) g_hold[p] = std::max(g_hold[p], until);
+        return true;
+    }
+    auto protectable = [](uint32_t p) {
+        return !g_watched[p] && g_physical_committed[p] && g_page_writes[p].load() < kRewritesHeld;
+    };
+    for (uint32_t p = first; p < last;) {
+        if (!protectable(p)) {
+            p++;
+            continue;
+        }
+        uint32_t start = p;
+        while (p < last && protectable(p)) g_watched[p++] = 1;
+        ProtectPages(start, p - start, PAGE_READONLY);
+    }
+    return false;
+}
 
 Stats Query() {
     std::lock_guard<std::recursive_mutex> lock(g_lock);

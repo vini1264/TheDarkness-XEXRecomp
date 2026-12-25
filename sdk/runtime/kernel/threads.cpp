@@ -5,7 +5,6 @@
 #include "cpu/dispatch.h"
 #include "kernel/kernel.h"
 
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -13,9 +12,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <pthread.h>
-#endif
 
 namespace kernel {
 
@@ -96,7 +92,6 @@ void MarkExited(Thread& t, uint32_t code) {
 }
 
 void NameHostThread(const char* name) {
-#ifdef _WIN32
     wchar_t w[64];
     size_t i = 0;
     for (; name[i] && i < 63; i++) w[i] = wchar_t(name[i]);
@@ -105,14 +100,10 @@ void NameHostThread(const char* name) {
     static Fn set = reinterpret_cast<Fn>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")));
     if (set) set(GetCurrentThread(), w);
-#else
-    pthread_setname_np(pthread_self(), name);
-#endif
 }
 
 void Spawn(std::function<void()> fn) {
     auto* f = new std::function<void()>(std::move(fn));
-#ifdef _WIN32
     auto entry = [](void* p) -> DWORD {
         std::unique_ptr<std::function<void()>> g(static_cast<std::function<void()>*>(p));
         (*g)();
@@ -120,23 +111,8 @@ void Spawn(std::function<void()> fn) {
     };
     HANDLE h = ::CreateThread(nullptr, kHostStack, entry, f, 0, nullptr);
     if (h) ::CloseHandle(h);
-#else
-    auto entry = [](void* p) -> void* {
-        std::unique_ptr<std::function<void()>> g(static_cast<std::function<void()>*>(p));
-        (*g)();
-        return nullptr;
-    };
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, kHostStack);
-    pthread_t th;
-    pthread_create(&th, &attr, entry, f);
-    pthread_detach(th);
-    pthread_attr_destroy(&attr);
-#endif
 }
 
-#ifdef _WIN32
 // guest processor p on physical core p, skipping core 0 when spare
 constexpr size_t kGuestProcessors = 6;
 
@@ -163,14 +139,32 @@ const std::vector<KAFFINITY>& HostCores() {
 
 size_t FirstGuestCore(size_t cores) { return cores > kGuestProcessors ? 1 : 0; }
 
-// fewer cores than guest processors: leave placement to the scheduler
 void PlaceOnCore(const Thread& t) {
     const std::vector<KAFFINITY>& cores = HostCores();
     if (cores.size() < kGuestProcessors) return;
     size_t core = (FirstGuestCore(cores.size()) + t.processor) % cores.size();
     ::SetThreadAffinityMask(static_cast<HANDLE>(t.host), cores[core]);
 }
-#endif
+
+constexpr int kRealtime = 15;  // sound engines ask for this or more
+
+// never below normal; only sound threads are raised
+void ApplyPriority(const Thread& t) {
+    HANDLE host = static_cast<HANDLE>(t.host);
+    if (t.priority >= kRealtime) {
+        ::SetThreadPriority(host, THREAD_PRIORITY_TIME_CRITICAL);
+    } else if (::GetThreadPriority(host) == THREAD_PRIORITY_TIME_CRITICAL) {
+        ::SetThreadPriority(host, THREAD_PRIORITY_NORMAL);
+    }
+}
+
+// t's host thread, which calls this
+void KeepHost(Thread& t) {
+    HANDLE self = nullptr;
+    ::DuplicateHandle(::GetCurrentProcess(), ::GetCurrentThread(), ::GetCurrentProcess(), &self, 0, FALSE,
+                      DUPLICATE_SAME_ACCESS);
+    t.host = self;
+}
 
 ThreadRef NewThread(uint32_t stack_size, uint8_t processor) {
     auto t = std::make_shared<Thread>();
@@ -228,13 +222,9 @@ void StartThread(ThreadRef t) {
         char name[32];
         std::snprintf(name, sizeof(name), "guest %X", t->id);
         NameHostThread(name);
-#ifdef _WIN32
-        HANDLE self = nullptr;
-        ::DuplicateHandle(::GetCurrentProcess(), ::GetCurrentThread(), ::GetCurrentProcess(), &self, 0, FALSE,
-                          DUPLICATE_SAME_ACCESS);
-        t->host = self;
+        KeepHost(*t);
         PlaceOnCore(*t);
-#endif
+        ApplyPriority(*t);
         PPCContext ctx;
         InitContext(*t, ctx);
         {
@@ -259,6 +249,7 @@ void StartHostThread(const char* name, std::function<void(PPCContext&)> fn) {
     Spawn([t, fn, n] {
         t_current = t;
         NameHostThread(n.c_str());
+        KeepHost(*t);
         PPCContext ctx;
         InitContext(*t, ctx);
         fn(ctx);
@@ -275,11 +266,7 @@ void ExitThread(uint32_t code) {
         mem::FreeStack(t->stack_top);
     }
     t_current.reset();
-#ifdef _WIN32
     ::ExitThread(code);
-#else
-    pthread_exit(nullptr);
-#endif
 }
 
 void Resume(Thread& t) {
@@ -304,15 +291,17 @@ void SuspendPoint() {
 void SetProcessor(Thread& t, uint8_t processor) {
     t.processor = processor;
     W8(t.pcr + kPcrProcessor, processor);
-#ifdef _WIN32
     if (t.host) PlaceOnCore(t);
-#endif
+}
+
+void SetPriority(Thread& t, int priority) {
+    t.priority = priority;
+    if (t.host) ApplyPriority(t);
 }
 
 // high resolution timer: 1 ms sleeps took 1.8 ms
 void SleepHost(int64_t ns) {
     if (ns <= 0) return;
-#ifdef _WIN32
     struct Timer {
         HANDLE h = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         ~Timer() {
@@ -326,31 +315,19 @@ void SleepHost(int64_t ns) {
         ::WaitForSingleObject(timer.h, INFINITE);
         return;
     }
-#endif
     std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
 }
 
-void RaiseHostThread() {
-#ifdef _WIN32
-    ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-#endif
-}
-
 void RaiseFrameThread() {
-#ifdef _WIN32
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-#endif
 }
 
 uint32_t HostCoreCount() {
-#ifdef _WIN32
     if (size_t n = HostCores().size()) return uint32_t(n);
-#endif
     return std::max(1u, std::thread::hardware_concurrency() / 2);
 }
 
 void UseHostCores() {
-#ifdef _WIN32
     const std::vector<KAFFINITY>& cores = HostCores();
     KAFFINITY rest = 0;
     size_t first = FirstGuestCore(cores.size());
@@ -358,7 +335,6 @@ void UseHostCores() {
         if (c < first || c >= first + kGuestProcessors) rest |= cores[c];
     }
     if (rest) ::SetThreadAffinityMask(::GetCurrentThread(), rest);
-#endif
 }
 
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3) {

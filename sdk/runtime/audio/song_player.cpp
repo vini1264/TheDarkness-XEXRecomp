@@ -11,7 +11,10 @@
 #include <wrl/client.h>
 #include <xaudio2.h>
 
+#include <chrono>
 #include <deque>
+
+#include "audio/device_watch.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -21,10 +24,13 @@ namespace {
 
 constexpr DWORD kAudio = DWORD(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
 constexpr size_t kQueued = 3;
+constexpr auto kRetry = std::chrono::seconds(1);  // between tries to open a device
 
 }  // namespace
 
 struct SongPlayer::Impl {
+    DeviceWatch watch;
+    std::chrono::steady_clock::time_point retry;
     ComPtr<IXAudio2> x2;
     IXAudio2MasteringVoice* master = nullptr;
     IXAudio2SourceVoice* voice = nullptr;
@@ -42,10 +48,20 @@ struct SongPlayer::Impl {
         return st.BuffersQueued;
     }
 
-    // new voice when the format changes
+    void Close() {
+        if (voice) voice->DestroyVoice();
+        if (master) master->DestroyVoice();
+        voice = nullptr;
+        master = nullptr;
+        x2.Reset();
+        watch.lost = false;
+    }
+
+    // remade when the format differs or the device is lost
     bool Fit(uint32_t song_channels, uint32_t song_rate) {
+        if (watch.lost) Close();
         if (!x2 && (FAILED(XAudio2Create(&x2, 0, XAUDIO2_DEFAULT_PROCESSOR)) ||
-                    FAILED(x2->CreateMasteringVoice(&master)))) {
+                    FAILED(x2->RegisterForCallbacks(&watch)) || FAILED(x2->CreateMasteringVoice(&master)))) {
             x2.Reset();
             return false;
         }
@@ -64,6 +80,14 @@ struct SongPlayer::Impl {
         channels = song_channels;
         rate = song_rate;
         return SUCCEEDED(voice->Start());
+    }
+
+    // the song waits for a device, then plays on past what was queued
+    void Reopen() {
+        auto now = std::chrono::steady_clock::now();
+        if (now < retry) return;
+        retry = now + kRetry;
+        Fit(channels, rate);
     }
 
     // false at the end
@@ -99,8 +123,7 @@ SongPlayer::SongPlayer() : impl_(std::make_unique<Impl>()) {}
 
 SongPlayer::~SongPlayer() {
     Stop();
-    if (impl_->voice) impl_->voice->DestroyVoice();
-    if (impl_->master) impl_->master->DestroyVoice();
+    impl_->Close();
 }
 
 bool SongPlayer::Load(const std::vector<uint8_t>& file, const std::wstring& name) {
@@ -155,6 +178,10 @@ void SongPlayer::Stop() {
 
 bool SongPlayer::Pump() {
     if (!impl_->song) return false;
+    if (!impl_->voice || impl_->watch.lost) {
+        impl_->Reopen();
+        return false;
+    }
     while (impl_->decoding && impl_->Queued() < kQueued) {
         std::vector<int16_t> block;
         if (impl_->Decode(block)) {

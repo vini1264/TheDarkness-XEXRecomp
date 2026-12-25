@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <optional>
 #include <unordered_set>
 
 using ppc::Insn;
@@ -12,7 +13,7 @@ namespace {
 constexpr uint32_t kThunkSize = 16;
 constexpr uint32_t kSprCtr = 9;
 constexpr uint32_t kSprLr = 8;
-constexpr int kTableWindow = 128;
+constexpr size_t kTableWindow = 128;
 constexpr uint32_t kMaxTableEntries = 4096;
 constexpr uint32_t kPadding = 0;
 
@@ -76,7 +77,7 @@ struct Value {
     uint64_t id = 0;
     uint32_t value = 0;
     uint32_t scale = 1;
-    uint32_t max = 0;  // 0 if unknown
+    uint32_t max = 0;      // 0 if unknown
     uint32_t size = 0;
     int shift = 0;
     uint32_t base = 0;
@@ -125,18 +126,28 @@ struct Regs {
 
 Value Fresh(const Insn& i) { return Value::Symbol(Mix(i.addr, 0xF00D)); }
 
+// also with a constant added
+Value AsIndex(const Value& v) {
+    if (v.kind != Value::kEntry) return v;
+    Value index = Value::Symbol(Mix(v.id, v.value));
+    if (v.relative) return Value::Symbol(Mix(Mix(index.id, uint32_t(v.shift)), v.base));
+    index.scale = 1u << v.shift;
+    return index;
+}
+
 Value TableLoad(const Value& a, const Value& b, uint32_t size, const Insn& i) {
-    const Value* table = a.kind == Value::kConst ? &a : &b;
-    const Value* index = a.kind == Value::kConst ? &b : &a;
-    if (table->kind != Value::kConst || index->kind != Value::kSymbol) return Fresh(i);
-    Value e = *index;
+    const Value& table = a.kind == Value::kConst ? a : b;
+    Value index = AsIndex(a.kind == Value::kConst ? b : a);
+    if (table.kind != Value::kConst || index.kind != Value::kSymbol) return Fresh(i);
+    Value e = index;
     e.kind = Value::kEntry;
-    e.value = table->value;
+    e.value = table.value;
     e.size = size;
     return e;
 }
 
-Value Shift(const Value& v, uint32_t sh, const Insn& i) {
+Value Shift(const Value& from, uint32_t sh, const Insn& i) {
+    Value v = from.relative ? AsIndex(from) : from;
     if (v.kind == Value::kSymbol && v.scale == 1) {
         Value s = v;
         s.scale = 1u << sh;
@@ -144,7 +155,7 @@ Value Shift(const Value& v, uint32_t sh, const Insn& i) {
         if (v.max && v.max < 0xFFFFFFFFu >> sh) s.max = v.max;
         return s;
     }
-    if (v.kind == Value::kEntry && v.shift == 0 && !v.relative) {
+    if (v.kind == Value::kEntry && v.shift == 0) {
         Value e = v;
         e.shift = int(sh);
         return e;
@@ -181,7 +192,23 @@ void Clobber(Regs& s, const Insn& i) {
     if (UpdatesBase(i.op)) s.r[i.Ra()] = Fresh(i);
 }
 
+// a call leaves r0, r3 to r12 and ctr to the callee
+void ClobberVolatile(Regs& s, const Insn& i) {
+    for (uint32_t n = 0; n <= 12; n++)
+        if (n != 1 && n != 2) s.r[n] = Value::Symbol(Mix(Fresh(i).id, n));
+    s.ctr = Fresh(i);
+}
+
+bool IsCall(const Insn& i) {
+    bool branch = i.op == Op::b || i.op == Op::bc || i.op == Op::bclr || i.op == Op::bcctr;
+    return branch && i.Link();
+}
+
 void Step(Regs& s, const Insn& i) {
+    if (IsCall(i)) {
+        ClobberVolatile(s, i);
+        return;
+    }
     switch (i.op) {
         case Op::addis:
             s.r[i.Rt()] = Add(s.Base(i.Ra()), Value::Const(i.Uimm() << 16), i);
@@ -214,9 +241,11 @@ void Step(Regs& s, const Insn& i) {
             }
             break;
         }
-        case Op::cmpli:
-            if (s.r[i.Ra()].kind == Value::kSymbol && s.r[i.Ra()].scale == 1) s.bounds[s.r[i.Ra()].id] = i.Uimm();
+        case Op::cmpli: {
+            Value v = AsIndex(s.r[i.Ra()]);
+            if (v.kind == Value::kSymbol && v.scale == 1) s.bounds[v.id] = i.Uimm();
             return;
+        }
         case Op::lwzx:
             s.r[i.Rt()] = TableLoad(s.Base(i.Ra()), s.r[i.Rb()], 4, i);
             return;
@@ -233,6 +262,31 @@ void Step(Regs& s, const Insn& i) {
             break;
     }
     Clobber(s, i);
+}
+
+// Entry count from the index compare, 0 without one
+Value TableEntry(const std::vector<Insn>& path, const std::vector<size_t>& joins, uint32_t& count) {
+    Value nearest;
+    for (size_t n : joins) {
+        Regs s;
+        for (size_t k = n; k-- > 0;) Step(s, path[k]);
+        if (s.ctr.kind != Value::kEntry) continue;
+        auto bound = s.bounds.find(s.ctr.id);
+        if (bound != s.bounds.end()) {
+            count = bound->second + 1;
+            return s.ctr;
+        }
+        if (nearest.kind != Value::kEntry) nearest = s.ctr;
+    }
+    return nearest;
+}
+
+std::optional<uint32_t> EntryTarget(const xex::Image& img, const Value& table, uint32_t index) {
+    uint32_t at = table.value + index * table.scale;
+    if (!img.Contains(at, table.size)) return std::nullopt;
+    const uint8_t* p = img.Ptr(at);
+    uint32_t entry = table.size == 4 ? img.U32(at) : table.size == 2 ? uint32_t(p[0] << 8 | p[1]) : p[0];
+    return table.relative ? table.base + (entry << table.shift) : entry;
 }
 
 }  // namespace
@@ -296,13 +350,17 @@ void Analysis::AddImports() {
 
 void Analysis::AddSeeds() {
     AddFunction(img.entry);
-    // prolog length in bits 0-7, length in 8-29
+    // prolog bits 0 to 7, length in words 8 to 29, handler 31
     for (uint32_t p = img.pdata; p && p + 8 <= img.pdata + img.pdata_size; p += 8) {
         uint32_t start = img.U32(p);
         uint32_t words = img.U32(p + 4) >> 8 & 0x3FFFFF;
-        if (AddFunction(start)) functions[start].pdata_end = start + words * 4;
+        if (!AddFunction(start)) continue;
+        functions[start].pdata_end = start + words * 4;
+        functions[start].handler = img.U32(p + 4) >> 31;
     }
     for (auto& [va, name] : cfg.functions) AddFunction(va);
+    for (auto& [entry, va] : cfg.missed)
+        if (entry == img.entry) AddFunction(va);
 }
 
 bool Analysis::AddFunction(uint32_t va) {
@@ -435,32 +493,24 @@ bool Analysis::ResolveTable(uint32_t bctr) {
         jump_tables[bctr] = {bctr, sw->second};
         return true;
     }
-    // values flow from the nearest branch target
-    uint32_t start = bctr;
-    for (int k = 1; k <= kTableWindow && IsCode(bctr - 4 * k) && !EndsPath(At(bctr - 4 * k)); k++) {
-        start = bctr - 4 * k;
-        if (labels_.count(start)) break;
-    }
-    Regs s;
-    for (uint32_t a = start; a < bctr; a += 4) Step(s, At(a));
-    const Value& v = s.ctr;
-    if (v.kind != Value::kEntry) return false;
-    auto bound = s.bounds.find(v.id);
+    Path path = PathTo(bctr);
     uint32_t count = 0;
-    if (bound != s.bounds.end()) count = bound->second + 1;
-    else if (v.id <= 32) count = BoundBefore(start, uint32_t(v.id - 1));
+    Value v = TableEntry(path.insns, path.joins, count);
+    if (v.kind != Value::kEntry) return false;
     bool by_max = !count && v.max;
     if (by_max) count = v.max + 1;
     if (!count && v.size == 4 && !v.relative && v.value == bctr + 4) count = InlineTableCount(v.value);
+    // unchecked: ends at the first entry outside the function
+    uint32_t owner = PdataOwner(bctr);
+    if (!count && owner && bctr + 4 < functions.at(owner).pdata_end) {
+        for (auto t = EntryTarget(img, v, 0); t && IsCode(*t) && PdataOwner(*t) == owner; t = EntryTarget(img, v, count))
+            count++;
+    }
     JumpTable jt{bctr, {}};
     for (uint32_t k = 0; count && count <= kMaxTableEntries && k < count; k++) {
-        uint32_t at = v.value + k * v.scale;
-        if (!img.Contains(at, v.size)) break;
-        const uint8_t* p = img.Ptr(at);
-        uint32_t entry = v.size == 4 ? img.U32(at) : v.size == 2 ? uint32_t(p[0] << 8 | p[1]) : p[0];
-        uint32_t target = v.relative ? v.base + (entry << v.shift) : entry;
-        if (!IsCode(target)) break;
-        jt.targets.push_back(target);
+        std::optional<uint32_t> target = EntryTarget(img, v, k);
+        if (!target || !IsCode(*target)) break;
+        jt.targets.push_back(*target);
     }
     // index-type-bounded tables end at the first non-code entry
     if (by_max && jt.targets.size() > 1) count = uint32_t(jt.targets.size());
@@ -470,8 +520,27 @@ bool Analysis::ResolveTable(uint32_t bctr) {
     }
     for (uint32_t a = v.value & ~3u; a < v.value + count * v.scale; a += 4)
         if (a >= lo_ && a < hi_ && CoverAt(a) == kFree) CoverAt(a) = kData;
+    for (uint32_t target : jt.targets) sources_.emplace(target, bctr);
     jump_tables[bctr] = std::move(jt);
     return true;
+}
+
+// at a join the path that falls in, else a branch to it
+Analysis::Path Analysis::PathTo(uint32_t bctr) const {
+    Path path;
+    std::unordered_set<uint32_t> seen;
+    uint32_t a = bctr;
+    while (path.insns.size() < kTableWindow) {
+        auto source = sources_.find(a);
+        if (IsCode(a - 4) && !EndsPath(At(a - 4))) a -= 4;
+        else if (source != sources_.end()) a = source->second;
+        else break;
+        if (!seen.insert(a).second) break;
+        path.insns.push_back(At(a));
+        if (sources_.count(a)) path.joins.push_back(path.insns.size());
+    }
+    path.joins.push_back(path.insns.size());
+    return path;
 }
 
 // unbounded tables after bctr end where the first case starts
@@ -486,21 +555,14 @@ uint32_t Analysis::InlineTableCount(uint32_t table) const {
     return end == 0xFFFFFFFF ? 0 : n;
 }
 
-// switch variable bounded by the cmpli before it
-uint32_t Analysis::BoundBefore(uint32_t start, uint32_t reg) const {
-    for (int k = 1; k <= kTableWindow && IsCode(start - 4 * k); k++) {
-        Insn i = At(start - 4 * k);
-        if (i.op == Op::cmpli && i.Ra() == reg) return i.Uimm() + 1;
-        if (EndsPath(i) || GprWritten(i) == int(reg) || (UpdatesBase(i.op) && i.Ra() == reg)) return 0;
-    }
-    return 0;
-}
-
-void Analysis::FindLabels() {
+void Analysis::FindSources() {
     for (uint32_t a = lo_; a + 4 <= hi_; a += 4) {
         if (!IsCode(a)) continue;
         Insn i = At(a);
-        if ((i.op == Op::b || i.op == Op::bc) && !i.Link()) labels_.insert(i.Target());
+        if ((i.op != Op::b && i.op != Op::bc) || i.Link()) continue;
+        // the nearest before the target, else the first after it
+        uint32_t target = i.Target();
+        if (a < target || !sources_.count(target)) sources_[target] = a;
     }
 }
 
@@ -593,6 +655,109 @@ void Analysis::GapFill() {
     }
 }
 
+// Hardware registers
+
+namespace {
+
+constexpr uint32_t kGpuRegisters = 0x7FC8;  // upper halves of their addresses
+constexpr uint32_t kXmaRegisters = 0x7FEA;
+constexpr uint32_t kXmaRegistersShifted = 0x1FFA;  // with 0x8000 or more, an index is added before a shift by 2
+// ring kick, terminate, display, scanline: behind checks
+constexpr uint32_t kSkippedRegisters[] = {0x7FC80714, 0x7FC83214, 0x7FC83408, 0x7FC86110, 0x7FC86530, 0x7FC86584};
+
+struct Uses {
+    uint32_t reg = 0;
+    std::vector<uint32_t> calls;
+    std::vector<uint32_t> constants;
+};
+
+// a displacement form load or store with a known base
+std::optional<uint32_t> KnownAddress(const Regs& s, const Insn& i) {
+    uint32_t primary = i.word >> 26;
+    bool ds_form = primary == 58 || primary == 62;
+    if (!ds_form && (primary < 32 || primary > 55)) return std::nullopt;
+    Value base = s.Base(i.Ra());
+    if (base.kind != Value::kConst) return std::nullopt;
+    return base.value + uint32_t(ds_form ? i.Ds() : i.Simm());
+}
+
+bool IsHardware(uint32_t address) {
+    return address >> 16 == kGpuRegisters &&
+           std::find(std::begin(kSkippedRegisters), std::end(kSkippedRegisters), address) == std::end(kSkippedRegisters);
+}
+
+Uses UsesOf(const Analysis& an, uint32_t entry) {
+    Uses uses;
+    Regs s;
+    for (uint32_t a : an.Body(entry)) {
+        Insn i = an.At(a);
+        if (std::optional<uint32_t> address = KnownAddress(s, i)) {
+            uses.constants.push_back(*address);
+            if (IsHardware(*address)) uses.reg = *address;
+        }
+        if (i.op == Op::b || i.op == Op::bc) uses.calls.push_back(i.Target());
+        const Value& low = s.r[i.Rt()];
+        bool shifted = i.op == Op::ori && i.Uimm() >= 0x8000 && low.kind == Value::kConst &&
+                       low.value == kXmaRegistersShifted << 16;
+        bool loaded = i.op == Op::addis && i.Ra() == 0 && i.Uimm() == kXmaRegisters;
+        if (shifted || loaded) uses.reg = kXmaRegisters << 16;
+        Step(s, i);
+        if (i.op != Op::addi && i.op != Op::addis) continue;
+        const Value& v = s.r[i.Rt()];
+        if (v.kind == Value::kConst) uses.constants.push_back(v.value);
+    }
+    return uses;
+}
+
+}  // namespace
+
+std::vector<HostNeed> Analysis::HostNeeds(const std::set<uint32_t>& replaced) const {
+    constexpr int kPointers = 3;     // followed from a constant to a table of functions
+    constexpr size_t kCallers = 3;
+    std::unordered_map<uint32_t, Uses> uses;
+    std::unordered_set<uint32_t> starts;  // of tables: one ends where the next begins
+    for (auto& [entry, f] : functions) {
+        if (f.kind == Kind::Import) uses[entry] = {};
+        if (f.kind != Kind::Code) continue;
+        Uses& u = uses[entry] = UsesOf(*this, entry);
+        starts.insert(u.constants.begin(), u.constants.end());
+    }
+    std::map<uint32_t, uint32_t> caller;
+    std::vector<uint32_t> reached;
+    std::unordered_set<uint32_t> tables;
+    auto reach = [&](uint32_t target, uint32_t from) {
+        if (uses.count(target) && caller.emplace(target, from).second) reached.push_back(target);
+    };
+    auto follow = [&](uint32_t address, uint32_t from) {
+        for (int depth = 0; depth <= kPointers; depth++) {
+            reach(address, from);
+            if (address % 4 || IsCode(address) || !img.Contains(address, 4) || !tables.insert(address).second) return;
+            uint32_t a = address;
+            do {
+                if (!img.Contains(a, 4) || !IsCode(img.U32(a))) break;
+                reach(img.U32(a), from);
+                a += 4;
+            } while (!starts.count(a));
+            address = img.U32(address);
+        }
+    };
+    std::vector<HostNeed> found;
+    reach(img.entry, 0);
+    for (size_t k = 0; k < reached.size(); k++) {
+        uint32_t function = reached[k];
+        if (replaced.count(function)) continue;
+        const Uses& u = uses.at(function);
+        for (uint32_t target : u.calls) reach(target, function);
+        for (uint32_t address : u.constants) follow(address, function);
+        bool import = functions.at(function).kind == Kind::Import;
+        if ((!u.reg && !import) || cfg.overridden.count(function)) continue;
+        HostNeed need{function, u.reg, {}};
+        for (uint32_t c = caller[function]; c && need.callers.size() < kCallers; c = caller[c]) need.callers.push_back(c);
+        found.push_back(need);
+    }
+    return found;
+}
+
 void Analysis::Finish() {
     bodies_.clear();
     for (auto& [va, f] : functions) {
@@ -604,7 +769,7 @@ void Analysis::Finish() {
 
 void Analysis::Run() {
     MarkData();
-    FindLabels();
+    FindSources();
     AddImports();
     FindHelpers();
     AddSeeds();

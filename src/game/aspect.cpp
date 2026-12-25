@@ -217,7 +217,7 @@ void BoxCubeLayout(PPCContext& ctx, uint8_t* base) {
 
 namespace aspect {
 
-float FrameAspect() { return app::DisplayAspect(); }
+float FrameAspect() { return app::FrameAspect(); }
 
 void WindowToFrame(float& x, float& y) {
     float window = input::WindowAspect(), frame = FrameAspect();

@@ -1,4 +1,4 @@
-// Music player (XMP): title playlists and the music folder beside the exe
+// Music player (XMP): playlists and the music folder
 #include <algorithm>
 #include <bit>
 #include <chrono>

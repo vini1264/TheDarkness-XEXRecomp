@@ -120,17 +120,16 @@ FormatInfo MakeInfo(TexFormat f) {
         case F::k_24_8: return {1, 4, DXGI_FORMAT_R32_FLOAT, kNone, 1, 4, Convert::kDepth24};
         case F::k_24_8_FLOAT: return {1, 4, DXGI_FORMAT_R32_FLOAT, kNone, 1, 4, Convert::kDepth24Float};
         case F::k_16:
-        case F::k_16_EXPAND:
         case F::k_16_INTERLACED:
             return Plain(2, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_SNORM);
-        case F::k_16_16:
-        case F::k_16_16_EXPAND:
-            return Plain(4, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM);
-        case F::k_16_16_16_16:
-        case F::k_16_16_16_16_EXPAND:
-            return Plain(8, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM);
+        case F::k_16_16: return Plain(4, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM);
+        case F::k_16_16_16_16: return Plain(8, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM);
+        // _EXPAND formats are halves read as floats
+        case F::k_16_EXPAND:
         case F::k_16_FLOAT: return Plain(2, DXGI_FORMAT_R16_FLOAT);
+        case F::k_16_16_EXPAND:
         case F::k_16_16_FLOAT: return Plain(4, DXGI_FORMAT_R16G16_FLOAT);
+        case F::k_16_16_16_16_EXPAND:
         case F::k_16_16_16_16_FLOAT: return Plain(8, DXGI_FORMAT_R16G16B16A16_FLOAT);
         case F::k_32: return Plain(4, DXGI_FORMAT_R32_UINT);
         case F::k_32_32: return Plain(8, DXGI_FORMAT_R32G32_UINT);
@@ -185,18 +184,6 @@ void SwapEndian(uint8_t* p, size_t n, Endian e) {
     }
 }
 
-// 2D tiling: 32x32-block macro tiles of 8x2 micro tiles
-uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch, uint32_t log2_bytes) {
-    uint32_t aligned = (pitch + 31) & ~31u;
-    uint32_t macro = ((x >> 5) + (y >> 5) * (aligned >> 5)) << (log2_bytes + 7);
-    uint32_t micro = ((x & 7) + ((y & 6) << 2)) << log2_bytes;
-    uint32_t offset = macro + ((micro & ~15u) << 1) + (micro & 15) + ((y & 8) << (3 + log2_bytes)) + ((y & 1) << 4);
-    uint32_t bank_pipe = (((y & 8) >> 2) + (x >> 3)) & 3;
-    uint32_t bytes = ((offset & ~511u) << 3) + ((offset & 448) << 2) + (offset & 63);
-    bytes += ((y & 16) << 7) + (bank_pipe << 6);
-    return bytes >> log2_bytes;
-}
-
 // 3D tiling: 32-block macro tiles over 16 rows by 4 slices
 uint32_t TiledOffset3D(uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint32_t height, uint32_t log2_bytes) {
     uint32_t slab = (z >> 2) * (height >> 4) + (y >> 4);
@@ -213,6 +200,7 @@ uint32_t TiledOffset3D(uint32_t x, uint32_t y, uint32_t z, uint32_t pitch, uint3
 namespace {
 
 constexpr uint32_t kTileBlocks = 32;
+constexpr uint32_t kVolumeSlices = 4;  // a volume level stores this many at a time
 constexpr uint32_t kLinearRowAlign = 256;
 constexpr uint32_t kLevelAlign = 4096;
 constexpr uint32_t kPackedTexels = 16;
@@ -230,6 +218,7 @@ uint32_t Log2(uint32_t v) { return v ? uint32_t(std::bit_width(v)) - 1 : 0; }
 
 Level MakeLevel(const TextureFetch& t, const FormatInfo& fi, uint32_t w, uint32_t h, uint32_t store_w,
                 uint32_t store_h, uint32_t address) {
+    bool volume = t.dimension == Dimension::D3;
     Level l;
     l.width = w;
     l.height = h;
@@ -240,38 +229,97 @@ Level MakeLevel(const TextureFetch& t, const FormatInfo& fi, uint32_t w, uint32_
         l.rows_blocks = Align(l.rows_blocks, kTileBlocks);
     } else {
         l.pitch_blocks = Align(l.pitch_blocks * fi.bytes, kLinearRowAlign) / fi.bytes;
+        // an untiled volume keeps its rows 32 at a time too
+        if (volume) l.rows_blocks = Align(l.rows_blocks, kTileBlocks);
     }
     l.address = address;
-    l.face_stride = Align(l.pitch_blocks * l.rows_blocks * fi.bytes, kLevelAlign);
+    uint32_t slice = l.pitch_blocks * l.rows_blocks * fi.bytes;
+    // a volume's slices follow each other unpadded
+    l.face_stride = volume ? slice : Align(slice, kLevelAlign);
+    l.bytes = slice;
     return l;
+}
+
+// short side at 16, 8, 4 texels, long side at 1/2, 1/4...
+void PlaceInTail(Level& l, const FormatInfo& fi, bool wide, uint32_t length, uint32_t index) {
+    bool on_long_side = index > 2;
+    uint32_t texels = on_long_side ? length >> (index - 2) : kPackedTexels >> index;
+    uint32_t offset = texels / fi.block;
+    bool across = on_long_side == wide;
+    l.x = across ? offset : 0;
+    l.y = across ? 0 : offset;
+}
+
+// up to the level's last block, other data may follow it
+uint32_t TailBytes(const Level& l, const FormatInfo& fi) {
+    uint32_t right = l.x + DivUp(l.width, fi.block);
+    uint32_t left = std::max(l.x, (right - 1) / kTileBlocks * kTileBlocks);  // last tile across
+    uint32_t last = 0;
+    for (uint32_t y = l.y; y < l.y + DivUp(l.height, fi.block); y++) {
+        for (uint32_t x = left; x < right; x++) {
+            last = std::max(last, TiledOffset2D(x, y, l.pitch_blocks, Log2(fi.bytes)));
+        }
+    }
+    return (last + 1) * fi.bytes;
 }
 
 }  // namespace
 
+std::vector<Level> TrimTail(const TextureFetch& t, std::vector<Level> levels) {
+    if (!t.tiled || t.dimension == Dimension::D3) return levels;
+    for (Level& l : levels) {
+        if (l.x || l.y) l.bytes = TailBytes(l, Info(t.format));
+    }
+    return levels;
+}
+
 std::vector<Level> Levels(const TextureFetch& t) {
     const FormatInfo& fi = Info(t.format);
+    uint32_t w2 = NextPow2(t.width);
+    uint32_t h2 = NextPow2(t.height);
+    bool wide = w2 > h2;
+    uint32_t in_tail = 0;  // levels placed there so far
+    uint32_t tail_length = std::max(w2, h2);  // its first level's long side
     std::vector<Level> levels;
     uint32_t pitch = t.pitch ? t.pitch : t.width;
     Level base = MakeLevel(t, fi, t.width, t.height, pitch, t.height, t.base);
-    // small level 0 sits in the packed tail
-    if (t.packed_mips && std::min(NextPow2(t.width), NextPow2(t.height)) <= kPackedTexels) {
-        uint32_t offset = kPackedTexels / fi.block;
-        if (NextPow2(t.width) > NextPow2(t.height)) base.y = offset;
-        else base.x = offset;
+    if (t.packed_mips && std::min(w2, h2) <= kPackedTexels) {
+        PlaceInTail(base, fi, wide, tail_length, in_tail++);
         if (!t.tiled) base.rows_blocks += base.y;
+        base.bytes = base.pitch_blocks * base.rows_blocks * fi.bytes;
     }
+    uint32_t last = std::min(t.mip_max, Log2(std::max(t.width, t.height)));
+    levels.reserve(1 + last);
     levels.push_back(base);
-    if (!t.mip_base || !t.mip_max) return levels;
+    // a level 0 in the tail has its mips beside it
+    uint32_t address = !t.mip_base && in_tail ? t.base : t.mip_base;
+    if (!address) return levels;
     uint32_t faces = t.dimension == Dimension::Cube ? t.depth : 1;
-    uint32_t w2 = NextPow2(t.width);
-    uint32_t h2 = NextPow2(t.height);
-    uint32_t address = t.mip_base;
-    for (uint32_t l = 1; l <= t.mip_max; l++) {
+    for (uint32_t l = 1; l <= last; l++) {
         uint32_t sw = std::max(1u, w2 >> l);
         uint32_t sh = std::max(1u, h2 >> l);
-        if (t.packed_mips && std::min(sw, sh) <= kPackedTexels) break;
-        Level level = MakeLevel(t, fi, std::max(1u, t.width >> l), std::max(1u, t.height >> l), sw, sh, address);
-        address += level.face_stride * faces;
+        bool packed = t.packed_mips && std::min(sw, sh) <= kPackedTexels;
+        if (packed && t.dimension == Dimension::D3) break;
+        uint32_t w = std::max(1u, t.width >> l);
+        uint32_t h = std::max(1u, t.height >> l);
+        Level level = MakeLevel(t, fi, w, h, sw, sh, address);
+        if (in_tail) {
+            level = levels.back();  // the same tile
+            level.width = w;
+            level.height = h;
+            level.address = address;
+        }
+        if (packed) {
+            if (!in_tail) tail_length = std::max(sw, sh);
+            PlaceInTail(level, fi, wide, tail_length, in_tail++);
+            if (!t.tiled && in_tail == 1) level.rows_blocks += level.y;
+            level.bytes = level.pitch_blocks * level.rows_blocks * fi.bytes;
+        } else if (t.dimension == Dimension::D3) {
+            uint32_t slices = Align(std::max(1u, NextPow2(t.depth) >> l), kVolumeSlices);
+            address += Align(level.face_stride * slices, kLevelAlign);
+        } else {
+            address += level.face_stride * faces;
+        }
         levels.push_back(level);
     }
     return levels;

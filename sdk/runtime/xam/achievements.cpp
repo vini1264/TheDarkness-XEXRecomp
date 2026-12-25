@@ -1,4 +1,4 @@
-// Achievements from the SPA, unlocks saved beside the profile
+// Achievements: listed from the SPA, unlocks beside the profile
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -24,7 +24,7 @@ constexpr uint16_t kNamespaceMetadata = 1;
 constexpr uint16_t kNamespaceImage = 2;
 constexpr uint16_t kNamespaceStrings = 3;
 constexpr uint64_t kAchievementList = 0x58414348;
-constexpr uint64_t kEnglish = 1;
+constexpr uint32_t kEnglish = 1;
 constexpr uint32_t kListHeader = 14;
 constexpr uint32_t kAchievementBytes = 0x24;
 
@@ -39,6 +39,7 @@ struct Unlock {
 
 std::mutex g_lock;
 std::vector<Achievement> g_list;
+std::map<uint32_t, std::vector<Achievement>> g_translated;  // the same list by console language, nothing unlocked
 std::map<uint32_t, std::vector<uint8_t>> g_images;
 std::vector<uint16_t> g_new;
 std::string g_file;
@@ -61,7 +62,8 @@ std::map<uint16_t, std::string> ReadStrings(const uint8_t* p, uint32_t size) {
     return out;
 }
 
-void ReadList(const uint8_t* p, uint32_t size, const std::map<uint16_t, std::string>& strings) {
+std::vector<Achievement> ReadList(const uint8_t* p, uint32_t size, const std::map<uint16_t, std::string>& strings) {
+    std::vector<Achievement> out;
     auto text = [&](uint16_t id) {
         auto it = strings.find(id);
         return it != strings.end() ? it->second : std::string();
@@ -77,8 +79,9 @@ void ReadList(const uint8_t* p, uint32_t size, const std::map<uint16_t, std::str
         a.image = Be32(e + 8);
         a.gamerscore = Be16(e + 12);
         a.flags = Be32(e + 16);
-        g_list.push_back(a);
+        out.push_back(a);
     }
+    return out;
 }
 
 // SPA: the XEX resource named after the title id
@@ -93,7 +96,7 @@ void LoadSpa() {
         const uint8_t* data = xdbf + kXdbfHeader + entries * kXdbfEntry + Be32(xdbf + 16) * kXdbfFree;
         const uint8_t* list = nullptr;
         uint32_t list_size = 0;
-        std::map<uint16_t, std::string> strings;
+        std::map<uint32_t, std::map<uint16_t, std::string>> strings;  // by language
         for (uint32_t i = 0; i < Be32(xdbf + 12); i++) {
             const uint8_t* e = xdbf + kXdbfHeader + i * kXdbfEntry;
             uint16_t ns = Be16(e);
@@ -104,10 +107,12 @@ void LoadSpa() {
                 list = at;
                 list_size = size;
             }
-            if (ns == kNamespaceStrings && id == kEnglish) strings = ReadStrings(at, size);
+            if (ns == kNamespaceStrings) strings[uint32_t(id)] = ReadStrings(at, size);
             if (ns == kNamespaceImage) g_images[uint32_t(id)].assign(at, at + size);
         }
-        if (list && list_size >= kListHeader) ReadList(list, list_size, strings);
+        if (!list || list_size < kListHeader) continue;
+        g_list = ReadList(list, list_size, strings[kEnglish]);
+        for (const auto& [language, texts] : strings) g_translated[language] = ReadList(list, list_size, texts);
     }
     LOGR("achievements: %zu in the title's SPA", g_list.size());
 }
@@ -177,10 +182,14 @@ bool AchievementsMessage(uint32_t message, uint32_t args, uint32_t& result) {
     return true;
 }
 
-std::vector<Achievement> Achievements() {
+std::vector<Achievement> Achievements(uint32_t language) {
     std::lock_guard lock(g_lock);
     Load();
-    return g_list;
+    auto it = g_translated.find(language);
+    if (it == g_translated.end()) return g_list;
+    std::vector<Achievement> out = it->second;
+    for (size_t i = 0; i < out.size(); i++) out[i].unlocked = g_list[i].unlocked;
+    return out;
 }
 
 std::vector<uint8_t> AchievementImage(uint32_t image) {

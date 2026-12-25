@@ -43,6 +43,8 @@ Device_RingLimit = 0x8
 Device_RingSegmentStart = 0x36CC
 # vertical blank (interrupt handler 827373F8): callback, count, count at the swap wait's end, swap wait, swaps
 Device_Vblank = 0x3CFC
+# the present interval: Reset 827440E8 copies the present parameters, this 0x34 into them
+Device_PresentInterval = 0x35DC
 # predicated tiling (BeginTiling 8273D320, EndTiling 8273D758, SetPredication 8273D1E8) as the library's other code
 # reads it: flags byte and its tiling bit, tile count, tile rects (16 bytes each) and the same rects aligned to 32;
 # SetViewport 8273BCA8 sizes to the extent (x then y) while the targets equal those saved at BeginTiling (the first
@@ -79,9 +81,14 @@ VertexInfo_Elements = 0x28
 XAudio_SourcePcm8 = 2
 XAudio_SourceFloat = 0
 XAudio_SourceXma = 3
+# levels set on a stopped voice glide once it plays (8276C468)
+XAudio_StoppedLevelsGlide = 1
+# a packet starts at the place set before it plays (827698B8)
+XAudio_PlaceBeforeStart = 1
 
 # voices as guest objects: vtable slots read from the wrappers 8275C730 to 8275CD50, the source part at +0x4C
 XAudio_VoiceSourcePart = 0x4C
+XAudioVoiceSlot_AddRef = 0x4
 XAudioVoiceSlot_Release = 0x8
 XAudioVoiceSlot_SetEffectState = 0x18
 XAudioVoiceSlot_SetEffectParam = 0x20
@@ -91,6 +98,7 @@ XAudioVoiceSlot_GetVoiceState = 0x30
 XAudioVoiceSlot_Stop = 0x3C
 XAudioVoiceSlot_SetVolume = 0x58
 XAudioSourceSlot_SubmitPacket = 0x1C
+XAudioSourceSlot_Discontinuity = 0x30
 XAudioSourceSlot_GetPacketPosition = 0x34
 XAudioSourceSlot_SetPacketPosition = 0x38
 XAudioSourceSlot_SetPacketLoopCount = 0x40

@@ -4,7 +4,6 @@
 #include <cctype>
 #include <cstring>
 
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -12,10 +11,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 namespace kernel {
 
@@ -49,20 +44,20 @@ std::string Upper(std::string s) {
     return s;
 }
 
+void SortByName(std::vector<Disc::Entry>& entries) {
+    std::sort(entries.begin(), entries.end(),
+              [](const Disc::Entry& a, const Disc::Entry& b) { return Upper(a.name) < Upper(b.name); });
+}
+
 }  // namespace
 
 Disc::~Disc() {
     if (file_ == -1) return;
-#ifdef _WIN32
     CloseHandle(HANDLE(file_));
-#else
-    close(int(file_));
-#endif
 }
 
 // positional reads, so threads don't queue
 uint32_t Disc::ReadAt(uint64_t at, void* out, uint32_t len) const {
-#ifdef _WIN32
     thread_local HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     OVERLAPPED o{};
     o.Offset = DWORD(at);
@@ -72,25 +67,19 @@ uint32_t Disc::ReadAt(uint64_t at, void* out, uint32_t len) const {
     if (!ReadFile(HANDLE(file_), out, len, nullptr, &o) && GetLastError() != ERROR_IO_PENDING) return 0;
     if (!GetOverlappedResult(HANDLE(file_), &o, &got, TRUE)) return 0;
     return got;
-#else
-    ssize_t got = pread(int(file_), out, len, off_t(at));
-    return got > 0 ? uint32_t(got) : 0;
-#endif
 }
 
 bool Disc::Open(const std::filesystem::path& path, std::string& error) {
     path_ = path;
-#ifdef _WIN32
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED,
                            nullptr);
     file_ = h == INVALID_HANDLE_VALUE ? -1 : intptr_t(h);
-#else
-    file_ = open(path.c_str(), O_RDONLY);
-#endif
     if (file_ == -1) {
         error = "cannot open the file";
         return false;
     }
+    uint8_t magic[4];
+    if (ReadAt(0, magic, 4) == 4 && xex::IsPackage(magic, 4)) return OpenPackage(error);
     for (uint64_t base : kPartitions) {
         uint8_t volume[kSector];
         if (ReadAt(base + kVolume, volume, kSector) != kSector) continue;
@@ -111,6 +100,26 @@ bool Disc::Open(const std::filesystem::path& path, std::string& error) {
     }
     error = "no Xbox 360 disc image";
     return false;
+}
+
+bool Disc::OpenPackage(std::string& error) {
+    package_ = std::make_unique<xex::PackageReader>();
+    auto read = [this](uint64_t at, void* out, uint32_t len) { return ReadAt(at, out, len); };
+    if (!package_->Open(read, error)) return false;
+    GetFileTime(HANDLE(file_), nullptr, nullptr, reinterpret_cast<FILETIME*>(&time_));
+    root_.dir = true;
+    AddPackageFolder(root_, xex::PackageReader::kRoot);
+    return true;
+}
+
+void Disc::AddPackageFolder(Entry& dir, uint16_t index) {
+    for (size_t i = 0; i < package_->entries.size(); i++) {
+        const xex::PackageReader::Entry& e = package_->entries[i];
+        if (e.parent != index) continue;
+        dir.children.push_back({e.name, e.at, e.size, e.folder, {}});
+        if (e.folder) AddPackageFolder(dir.children.back(), uint16_t(i));
+    }
+    SortByName(dir.children);
 }
 
 bool Disc::ReadDir(Entry& dir, int depth) {
@@ -142,8 +151,7 @@ bool Disc::ReadDir(Entry& dir, int depth) {
         dir.children.push_back({std::string(reinterpret_cast<const char*>(&table[at + kEntryHead]), length),
                                 base_ + uint64_t(sector) * kSector, size, (attributes & kFolder) != 0, {}});
     }
-    std::sort(dir.children.begin(), dir.children.end(),
-              [](const Entry& a, const Entry& b) { return Upper(a.name) < Upper(b.name); });
+    SortByName(dir.children);
     for (Entry& child : dir.children)
         if (child.dir && !ReadDir(child, depth + 1)) return false;
     return true;
@@ -179,7 +187,8 @@ const Disc::Entry* Disc::Find(std::string_view path) const {
 
 uint32_t Disc::Read(const Entry& file, uint64_t pos, void* out, uint32_t len) const {
     if (file.dir || pos >= file.size) return 0;
-    return ReadAt(file.offset + pos, out, uint32_t(std::min<uint64_t>(len, file.size - pos)));
+    len = uint32_t(std::min<uint64_t>(len, file.size - pos));
+    return package_ ? package_->Read(file.offset + pos, out, len) : ReadAt(file.offset + pos, out, len);
 }
 
 bool Disc::Load(std::string_view path, std::vector<uint8_t>& out) const {

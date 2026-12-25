@@ -48,6 +48,8 @@ Device_Swaps = 0x4240
 Device_FlipQueue = 0x4244
 Device_VblankLock = 0x42D0
 Device_VblankEvent = 0x5F7C
+# the present interval: Reset 826898D0 copies the present parameters, this 0x34 into them
+Device_PresentInterval = 0x36A0
 # the behaviour flags CreateDevice 82678B40 keeps, and the one that leaves out D3D's hardware threads (826843C8)
 Device_CreateFlags = 0x5F38
 Device_NoHardwareThreads = 0x100
@@ -96,3 +98,8 @@ VertexInfo_Skip = 0x18
 VertexInfo_ElementCount = 0x1C
 VertexInfo_OutputCount = 0x20
 VertexInfo_Elements = 0x24
+# XAUDIO2_VOICE_DETAILS after its creation flags: active flags come first in this build, then channels and rate
+XAudio2_VoiceDetailsChannels = 0x8
+XAudio2_VoiceDetailsRate = 0xC
+# a level's ramp is whole fours of frames, and a mono voice's into a stereo one plays 6 7 8 9 of it as 8 9 8 9, and so on
+XAudio2_RampsByFour = 1

@@ -204,6 +204,8 @@ constexpr size_t kDdsAlphaMask = 104;
 constexpr size_t kDdsCaps = 108;
 constexpr size_t kDdsHeaderBytes = 128;
 constexpr size_t kDx10Format = 128;
+constexpr size_t kDx10Dimension = 132;
+constexpr size_t kDx10ArraySize = 140;
 constexpr size_t kDx10HeaderBytes = 148;
 
 constexpr uint32_t kDdsHeaderSize = 124;
@@ -302,6 +304,14 @@ std::vector<uint8_t> DdsHeader(const Image& img) {
         if (img.format == DXGI_FORMAT_BC2_UNORM) cc = FourCC("DXT3");
         if (img.format == DXGI_FORMAT_BC3_UNORM) cc = FourCC("DXT5");
         Write32(h, kDdsPixelFlags, kDdpfFourCC);
+        if (!DumpFormatName(img.format)) {
+            constexpr uint32_t kTexture2D = 3;
+            cc = FourCC("DX10");
+            h.resize(kDx10HeaderBytes);
+            Write32(h, kDx10Format, img.format);
+            Write32(h, kDx10Dimension, kTexture2D);
+            Write32(h, kDx10ArraySize, 1);
+        }
         Write32(h, kDdsFourCC, cc);
         return h;
     }
@@ -556,6 +566,19 @@ void Dump(uint64_t key, Image img) {
             WriteDds(path, img);
         } else {
             WritePng(path, img);
+        }
+    });
+}
+
+void Save(const fs::path& stem, Image img) {
+    bool png = DumpFormatName(img.format);
+    fs::path path = stem;
+    path += png ? ".png" : ".dds";
+    Post([path, png, img = std::move(img)] {
+        if (png) {
+            WritePng(path, img);
+        } else {
+            WriteDds(path, img);
         }
     });
 }

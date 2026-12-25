@@ -487,6 +487,9 @@ constexpr Pattern V128(uint32_t value, uint32_t mask) { return {value, mask}; }
     OP(vminfp128, "vminfp128", V128(0x180002C0, 0xFC0003D0)) \
     OP(vmrghw128, "vmrghw128", V128(0x18000300, 0xFC0003D0)) \
     OP(vmrglw128, "vmrglw128", V128(0x18000340, 0xFC0003D0)) \
+    /* the byte unpacks with vA 96 are the halfword ones */ \
+    OP(vupkhsh128, "vupkhsh128", V128(0x180007A0, 0xFC1F07F0)) \
+    OP(vupklsh128, "vupklsh128", V128(0x180007E0, 0xFC1F07F0)) \
     OP(vupkhsb128, "vupkhsb128", V128(0x18000380, 0xFC0003D0)) \
     OP(vupklsb128, "vupklsb128", V128(0x180003C0, 0xFC0003D0)) \
     OP(vcmpeqfp128, "vcmpeqfp128", V128(0x18000000, 0xFC000390)) \

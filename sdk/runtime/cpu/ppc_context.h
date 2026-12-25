@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-// Vector registers are byte-reversed: guest element i of n is host lane n-1-i
+// Byte-reversed: guest element i of n is host lane n-1-i
 typedef uint8_t PPCVec __attribute__((vector_size(16)));
 
 struct PPCCr {
@@ -46,6 +46,14 @@ struct PPCImport {
     uint32_t ordinal;
 };
 
+// A place in a function where an exception can go on
+struct PPCResumePoint {
+    uint32_t at;
+    uint32_t function;
+    PPCFunc* body;
+    PPCFunc* resume;
+};
+
 extern "C" const PPCFuncMapping PPCFuncMappings[];
 extern "C" const PPCImport PPCImports[];
 extern "C" const uint32_t PPCCodeBase;
@@ -55,6 +63,7 @@ extern "C" const uint32_t PPCImageEnd;
 extern "C" const uint32_t PPCEntryPoint;
 extern "C" PPCFunc* const PPCBodies[];
 extern "C" const uint8_t PPCExactCallees[];  // must not be overridden
+extern "C" const PPCResumePoint PPCResumePoints[];  // in address order, at 0 at the end
 extern "C" const uint32_t PPCSymbols[];
 extern "C" const char PPCSymbolsKey[];
 extern "C" const char PPCUpdate[];

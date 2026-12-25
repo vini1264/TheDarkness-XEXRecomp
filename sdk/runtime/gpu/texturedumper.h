@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <filesystem>
 #include <vector>
 
 #include <dxgiformat.h>
@@ -33,6 +34,8 @@ uint64_t Key(const xenos::TextureFetch& t, const Level& top);
 bool WantsDump(uint64_t key);
 // PNG level 0, or DDS with every level
 void Dump(uint64_t key, Image img);
+// PNG where dumps write one, else DDS
+void Save(const std::filesystem::path& stem, Image img);
 
 Lookup Take(uint64_t key, Image& out);
 

@@ -20,6 +20,7 @@ inline const char* RendererName(Renderer r) {
     if (r == Renderer::D3D11) return "Direct3D 11";
     return r == Renderer::Vulkan ? "Vulkan" : "Direct3D 12";
 }
+bool OnWine();  // or Proton
 Renderer DefaultRenderer();  // Vulkan on Wine/Proton, else D3D12, else D3D11
 inline constexpr uint32_t kFpsCapRefresh = 1;
 // just under the refresh rate, for G-Sync/FreeSync
@@ -36,16 +37,18 @@ struct Port {
 };
 
 struct Settings {
+    std::string monitor;  // a Monitor::device, empty for the primary
     DisplayMode display_mode = DisplayMode::Borderless;
-    uint32_t monitor = 0;  // DISPLAYn, 0 = primary
     uint32_t width = 0, height = 0;  // 0 = desktop
     uint32_t render_percent = 100;
     uint32_t fps_cap = kFpsCapRefresh;  // 0 unlimited
+    uint32_t colour_blind = 0;       // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
     bool vsync = true;
+    bool hdr_output = false;         // HDR10 on a display with Windows HDR on
     Renderer renderer = DefaultRenderer();  // falls back to the others on failure
-    uint32_t aniso = 0;  // 0 off
-    uint32_t msaa = 0;  // 0 off
-    bool async_shaders = true;  // settings file only
+    uint32_t aniso = 0;              // 0 off
+    uint32_t msaa = 0;               // 0 off
+    bool async_shaders = true;       // settings file only
     bool frame_log = false;  // logs/frametimes.csv, settings file only
     bool custom_textures = true;
     bool dump_textures = false;
@@ -53,9 +56,9 @@ struct Settings {
     uint32_t audio_output = 0;
     bool pause_on_focus_loss = true;
     bool achievement_popup = true;
-    uint32_t language = 0;  // 0 = Windows language
-    std::string join_ip;  // system link host outside the LAN
-    std::string microphone;  // empty = default
+    uint32_t language = 0;             // 0 = Windows language
+    std::string join_ip;                   // system link host outside the LAN
+    std::string microphone;                // empty = default
     bool push_to_talk = false;
     Port players[kPorts] = {{true, 0}, {false, 1}, {false, 2}, {false, 3}};
 };
@@ -72,35 +75,40 @@ struct Mode {
 Mode Desktop();
 // progressive, 640x480 and up, smallest first
 std::vector<Mode> Resolutions();
-struct Monitor {
-    uint32_t number, width, height;
-    bool primary;
-};
-std::vector<Monitor> Monitors();
-void DisplayChanged();  // drops the monitor and mode lists
-int MonitorIndex(const std::vector<Monitor>& list);
-std::string MonitorName(const Monitor& m);
-void* GameMonitor();  // primary when none matches
 Mode Output();
 Mode CachedOutput();
+struct Monitor {
+    std::string device;  // \\.\DISPLAY1
+    int number;          // Windows' own number for it
+    Mode desktop;
+    bool primary;
+};
+std::vector<Monitor> Monitors();               // the connected ones in number order, never empty
+void* FindMonitor(const std::string& device);  // HMONITOR, the primary for empty or an unplugged one
+void DisplayChanged();  // drops the monitor and mode lists
+int MonitorIndex(const std::vector<Monitor>& list);  // of the monitor setting
+std::string MonitorName(const Monitor& m);
 float RenderScale(uint32_t guest_height);
 struct GameLanguage {
     uint32_t id;
     const char* name;
     const char* folder;  // its files in the game
 };
-// GameInfo::languages the player's copy has
-const std::vector<GameLanguage>& Languages();
-// falls back to English
+// the Language ids the player's copy has
+const std::vector<uint32_t>& Languages();
+// GameInfo::language_files of Languages()
+std::vector<GameLanguage> LanguageFiles();
+// falls back to English, else the first language shipped
 uint32_t ResolveLanguage(uint32_t setting);
 // resolved at startup
 uint32_t BootLanguage();
 // 3:2 or wider reports a widescreen TV
 bool Widescreen();
-float DisplayAspect();
+// any thread
+float FrameAspect();
 
 std::filesystem::path ExeDir();
-// finds the game in assets (files or .iso)
+// the game found in assets, mounted as game:
 struct GameFiles {
     std::filesystem::path dir;
     std::vector<uint8_t> xex;
@@ -146,13 +154,14 @@ struct Option {
     bool* flag;
     uint32_t* value;
 };
-// another release run by the same executable
+// another release of the game this executable can run
 struct Release {
     const char* xex;
     const char* sha1;
     const char* config;
     const wchar_t* name;
     const char* folder;
+    std::vector<uint32_t> languages;  // the Language ids it ships, empty for GameInfo::languages
 };
 struct GameInfo {
     const wchar_t* title;
@@ -179,11 +188,19 @@ struct GameInfo {
     WindowColours compiler_colours{};
     // shader archives prebuilt on first start
     std::vector<const char*> shader_files;
-    std::vector<GameLanguage> languages;  // English when empty
-    // 0 or null for 16:9
-    float (*display_aspect)() = nullptr;
+    std::vector<uint32_t> languages;  // the Language ids the game ships, English alone when empty
+    std::vector<GameLanguage> language_files;  // in place of languages: only those the player's copy has
+    float (*frame_aspect)();  // any thread; null or 0: the console's
+    // render thread; 3x3 on linear colour, null: colour blind setting
+    bool (*frame_colour)(float m[9]);
+    // title draws half a pixel up and left, as D3D9 on PC
+    bool half_pixel_offset;
+    bool no_gamma_textures;  // the title samples none, so its shaders skip the check at each fetch
+    // refresh rate cap follows the title's present interval
+    bool title_frame_rate;
 };
 extern const GameInfo kGame;
+const Release* FoundRelease();  // null: the game this executable was made from
 
 // fps cap, on the render thread before Present
 void Pace();
@@ -208,6 +225,8 @@ private:
     std::atomic<int64_t>& to_;
     std::chrono::steady_clock::time_point from_ = std::chrono::steady_clock::now();
 };
+void SetTitleRate(uint32_t rate);  // the rate the title asks Direct3D for
+uint32_t TitleRate();  // that rate, 0 without GameInfo::title_frame_rate
 // focus pause
 void WaitWhileUnfocused();
 

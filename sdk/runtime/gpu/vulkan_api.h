@@ -97,6 +97,7 @@ namespace gpu {
     X(vkCmdPipelineBarrier2)            \
     X(vkCmdBeginRendering)              \
     X(vkCmdEndRendering)                \
+    X(vkCmdExecuteCommands)             \
     X(vkCmdBindPipeline)                \
     X(vkCmdBindDescriptorSets)          \
     X(vkCmdPushDescriptorSetKHR)        \

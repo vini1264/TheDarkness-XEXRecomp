@@ -1,11 +1,14 @@
 #include <algorithm>
 #include <bitset>
 #include <chrono>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <unordered_map>
 
 #include "app/app.h"
+#include "kernel/crypto.h"
 #include "kernel/exports.h"
 
 namespace kernel {
@@ -18,7 +21,6 @@ KERNEL_DATA(0xAD, KeTimeStampBundle, 0x18);
 KERNEL_DATA(0x156, XboxHardwareInfo, 0x10);
 KERNEL_DATA(0x157, XboxKrnlBaseVersion, 8);
 KERNEL_DATA(0x158, XboxKrnlVersion, 8);
-KERNEL_DATA(0x193, XexExecutableModuleHandle, 4);
 KERNEL_DATA(0x1AE, ExLoadedCommandLine, 0x400);
 KERNEL_DATA(0x1AF, ExLoadedImageName, 0x100);
 KERNEL_DATA(0x0E, ExEventObjectType, 0x20);
@@ -38,13 +40,6 @@ constexpr uint32_t kHardwareProcessors = 0x4;
 constexpr uint32_t kHardwareHddPresent = 0x20;
 constexpr uint8_t kHardwareThreads = 6;
 constexpr uint16_t kKernelVersion[] = {2, 0, 17559, 0};
-constexpr uint32_t kLdrSize = 0x100;
-constexpr uint32_t kLdrDllBase = 0x18;
-constexpr uint32_t kLdrImageSize = 0x20;
-constexpr uint32_t kLdrXexHeaderBase = 0x58;
-
-uint32_t g_title_module = 0;
-uint32_t g_xex_header = 0;
 
 uint64_t InterruptTime() { return uint64_t(GuestNs() / 100); }
 
@@ -61,16 +56,6 @@ void RunClock() {
         W32(bundle + kBundleTickCount, uint32_t(ms));
         std::this_thread::sleep_for(milliseconds(1));
     }
-}
-
-void PutTitleModule(const xex::Image& img) {
-    g_xex_header = mem::AllocSystem(uint32_t(img.header.size()), 16);
-    std::memcpy(HostPtr(g_xex_header), img.header.data(), img.header.size());
-    g_title_module = mem::AllocSystem(kLdrSize, 16);
-    W32(g_title_module + kLdrDllBase, img.base);
-    W32(g_title_module + kLdrImageSize, uint32_t(img.memory.size()));
-    W32(g_title_module + kLdrXexHeaderBase, g_xex_header);
-    W32(kdata_XexExecutableModuleHandle, g_title_module);
 }
 
 }  // namespace
@@ -213,9 +198,24 @@ KERNEL_EXPORT(0x4D, KeAcquireSpinLockAtRaisedIrql) {
     return 0;
 }
 
+// (lock): whether the lock was free and is now held
+KERNEL_EXPORT(0xAE, KeTryToAcquireSpinLockAtRaisedIrql) { return AtomicCompareSwap32(a[0], 0, Me()); }
+
 KERNEL_EXPORT(0x89, KeReleaseSpinLockFromRaisedIrql) {
     ReleaseSpinLock(a[0]);
     return 0;
+}
+
+// (dpc, routine, context)
+KERNEL_EXPORT(0x6F, KeInitializeDpc) {
+    InitDpc(a[0], a[1], a[2]);
+    return 0;
+}
+
+// (dpc, argument, argument)
+KERNEL_EXPORT(0x7B, KeInsertQueueDpc) {
+    QueueDpc(a[0], a[1], a[2]);
+    return 1;
 }
 
 
@@ -294,6 +294,16 @@ KERNEL_EXPORT(0xEE, NtQueryVirtualMemory) {
 
 KERNEL_EXPORT(0xBA, MmAllocatePhysicalMemoryEx) { return mem::AllocPhysical(a[1], a[2], a[3], a[4], a[5]); }
 
+// (size): pool memory from the system heap, 0 when it is full
+KERNEL_EXPORT(0x9, ExAllocatePool) { return mem::AllocSystem(a[0]); }
+KERNEL_EXPORT(0xA, ExAllocatePoolWithTag) { return mem::AllocSystem(a[0]); }
+KERNEL_EXPORT(0xB, ExAllocatePoolTypeWithTag) { return mem::AllocSystem(a[0]); }
+
+KERNEL_EXPORT(0xF, ExFreePool) {
+    mem::FreeSystem(a[0]);
+    return 0;
+}
+
 KERNEL_EXPORT(0xBD, MmFreePhysicalMemory) {
     mem::FreePhysical(a[1]);
     return 0;
@@ -301,8 +311,62 @@ KERNEL_EXPORT(0xBD, MmFreePhysicalMemory) {
 
 KERNEL_EXPORT(0xBE, MmGetPhysicalAddress) { return mem::PhysicalFromVirtual(a[0]); }
 KERNEL_EXPORT(0xC5, MmQueryAllocationSize) { return mem::AllocationSize(a[0]); }
-KERNEL_EXPORT(0xC4, MmQueryAddressProtect) { return 4; }
+// titles walk to this page to find a stack's end
+KERNEL_EXPORT(0xC4, MmQueryAddressProtect) { return mem::QueryProtect(a[0]); }
 KERNEL_EXPORT(0xC7, MmSetAddressProtect) { return 0; }
+
+namespace {
+
+// scattered pages seen as one piece until unlocked
+struct LockedSegments {
+    std::vector<uint32_t> pages;
+    uint32_t size = 0;
+};
+std::mutex g_segments_lock;
+std::unordered_map<uint32_t, LockedSegments> g_segments;  // by the address of the piece
+
+void CopySegments(const LockedSegments& s, uint32_t piece, bool out) {
+    for (uint32_t i = 0; i < s.pages.size(); i++) {
+        uint32_t at = piece + i * mem::kPage;
+        uint32_t bytes = std::min(mem::kPage, s.size - i * mem::kPage);
+        std::memcpy(HostPtr(out ? s.pages[i] : at), HostPtr(out ? at : s.pages[i]), bytes);
+    }
+}
+
+}  // namespace
+
+// (mode, FILE_SEGMENT_ELEMENT array, size, access)
+KERNEL_EXPORT(0xC0, MmLockAndMapSegmentArray) {
+    constexpr uint32_t kReadWrite = 4;
+    constexpr uint32_t kElementBytes = 8;  // a 64 bit pointer
+    LockedSegments s;
+    s.size = a[2];
+    for (uint32_t i = 0; i * mem::kPage < s.size; i++) s.pages.push_back(R32(a[1] + i * kElementBytes + 4));
+    uint32_t piece = 0;
+    uint32_t region = s.size;
+    if (mem::AllocateVirtual(piece, region, mem::kMemCommit | mem::kMemReserve, kReadWrite)) return 0;
+    CopySegments(s, piece, false);
+    std::lock_guard<std::mutex> lock(g_segments_lock);
+    g_segments[piece] = std::move(s);
+    return piece;
+}
+
+// (piece): what the title wrote to it goes to the segments
+KERNEL_EXPORT(0xC9, MmUnlockAndUnmapSegmentArray) {
+    LockedSegments s;
+    {
+        std::lock_guard<std::mutex> lock(g_segments_lock);
+        auto it = g_segments.find(a[0]);
+        if (it == g_segments.end()) return 0;
+        s = std::move(it->second);
+        g_segments.erase(it);
+    }
+    CopySegments(s, a[0], true);
+    uint32_t piece = a[0];
+    uint32_t region = 0;
+    mem::FreeVirtual(piece, region, mem::kMemRelease);
+    return 0;
+}
 
 KERNEL_EXPORT(0xC6, MmQueryStatistics) {
     uint32_t o = a[0];
@@ -366,6 +430,15 @@ KERNEL_EXPORT(0xF6, NtSetEvent) {
     ObjectRef o = FromHandle(a[0]);
     if (!o) return kInvalidHandle;
     int32_t prev = SetEvent(*o);
+    if (a[1]) W32(a[1], uint32_t(prev));
+    return kSuccess;
+}
+
+// (handle, previous state out)
+KERNEL_EXPORT(0xE2, NtPulseEvent) {
+    ObjectRef o = FromHandle(a[0]);
+    if (!o) return kInvalidHandle;
+    int32_t prev = PulseEvent(*o);
     if (a[1]) W32(a[1], uint32_t(prev));
     return kSuccess;
 }
@@ -506,6 +579,8 @@ KERNEL_EXPORT(0x110, ObReferenceObjectByHandle) {
     return kSuccess;
 }
 
+// the host counts its objects itself
+KERNEL_EXPORT(0x10F, ObReferenceObject) { return 0; }
 KERNEL_EXPORT(0x105, ObDereferenceObject) { return 0; }
 
 KERNEL_EXPORT(0x10E, ObOpenObjectByPointer) {
@@ -562,6 +637,14 @@ KERNEL_EXPORT(0xFC, NtSuspendThread) {
     return kSuccess;
 }
 
+// (thread, routine, three arguments)
+KERNEL_EXPORT(0xE3, NtQueueApcThread) {
+    Thread* t = ThreadFromHandle(a[0]);
+    if (!t) return kInvalidHandle;
+    QueueApc(*t, a[1], a[2], a[3], a[4]);
+    return kSuccess;
+}
+
 KERNEL_EXPORT(0x92, KeResumeThread) {
     Thread* t = ThreadAt(a[0]);
     if (!t) return 0;
@@ -583,7 +666,7 @@ KERNEL_EXPORT(0x99, KeSetBasePriorityThread) {
     Thread* t = ThreadAt(a[0]);
     if (!t) return 0;
     int old = t->priority;
-    t->priority = int32_t(a[1]);
+    SetPriority(*t, int32_t(a[1]));
     return uint32_t(old);
 }
 
@@ -632,90 +715,127 @@ KERNEL_EXPORT(0x155, KeTlsSetValue) {
     return 1;
 }
 
+// hashes in steps, their state kept in the title's own block
+
+KERNEL_EXPORT(0x18F, XeCryptShaInit) {
+    crypto::ShaInit(HostPtr(a[0]));
+    return kSuccess;
+}
+
+// (state, data, length)
+KERNEL_EXPORT(0x190, XeCryptShaUpdate) {
+    crypto::ShaUpdate(HostPtr(a[0]), static_cast<const uint8_t*>(HostPtr(a[1])), a[2]);
+    return kSuccess;
+}
+
+// (state, digest out, bytes of it wanted)
+KERNEL_EXPORT(0x191, XeCryptShaFinal) {
+    uint8_t digest[20];
+    crypto::ShaFinal(HostPtr(a[0]), digest);
+    std::memcpy(HostPtr(a[1]), digest, std::min<size_t>(a[2], sizeof(digest)));
+    return kSuccess;
+}
+
+// (three times data and length, digest out, its bytes)
+KERNEL_EXPORT(0x192, XeCryptSha) {
+    alignas(8) uint8_t state[128];
+    uint8_t digest[20];
+    crypto::ShaInit(state);
+    for (uint32_t i = 0; i < 6; i += 2)
+        if (a[i]) crypto::ShaUpdate(state, static_cast<const uint8_t*>(HostPtr(a[i])), a[i + 1]);
+    crypto::ShaFinal(state, digest);
+    std::memcpy(HostPtr(a[6]), digest, std::min<size_t>(a[7], sizeof(digest)));
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x184, XeCryptMd5Init) {
+    crypto::Md5Init(HostPtr(a[0]));
+    return kSuccess;
+}
+
+// (state, data, length)
+KERNEL_EXPORT(0x185, XeCryptMd5Update) {
+    crypto::Md5Update(HostPtr(a[0]), static_cast<const uint8_t*>(HostPtr(a[1])), a[2]);
+    return kSuccess;
+}
+
+// (state, digest out, its bytes); may be read from the state
+KERNEL_EXPORT(0x186, XeCryptMd5Final) {
+    constexpr uint32_t kStateDigest = 4;
+    constexpr uint32_t kDigestBytes = 16;
+    crypto::Md5Final(HostPtr(a[0]));
+    std::memcpy(HostPtr(a[1]), HostPtr(a[0] + kStateDigest), std::min(a[2], kDigestBytes));
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x310, XeCryptSha256Init) {
+    crypto::Sha256Init(HostPtr(a[0]));
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x311, XeCryptSha256Update) {
+    crypto::Sha256Update(HostPtr(a[0]), static_cast<const uint8_t*>(HostPtr(a[1])), a[2]);
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x312, XeCryptSha256Final) {
+    uint8_t digest[32];
+    crypto::Sha256Final(HostPtr(a[0]), digest);
+    std::memcpy(HostPtr(a[1]), digest, std::min<size_t>(a[2], sizeof(digest)));
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x314, XeCryptSha384Init) {
+    crypto::Sha384Init(HostPtr(a[0]));
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x31F, XeCryptSha512Init) {
+    crypto::Sha512Init(HostPtr(a[0]));
+    return kSuccess;
+}
 
 namespace {
 
-uint32_t HeaderField(uint32_t base, uint32_t key) {
-    constexpr uint32_t kHeaderCount = 0x14;
-    constexpr uint32_t kHeaderList = 0x18;
-    uint32_t count = R32(base + kHeaderCount);
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t entry = base + kHeaderList + i * 8;
-        if (R32(entry) != key) continue;
-        uint32_t value = R32(entry + 4);
-        return (key & 0xFF) <= 1 ? value : base + value;
-    }
-    return 0;
+uint32_t UpdateSha512(const Args& a) {
+    crypto::Sha512Update(HostPtr(a[0]), static_cast<const uint8_t*>(HostPtr(a[1])), a[2]);
+    return kSuccess;
+}
+
+uint32_t EndSha512(const Args& a, size_t digest_bytes) {
+    uint8_t digest[64];
+    crypto::Sha512Final(HostPtr(a[0]), digest);
+    std::memcpy(HostPtr(a[1]), digest, std::min<size_t>(a[2], digest_bytes));
+    return kSuccess;
 }
 
 }  // namespace
 
-uint32_t XexHeaderField(uint32_t key) { return HeaderField(g_xex_header, key); }
+KERNEL_EXPORT(0x315, XeCryptSha384Update) { return UpdateSha512(a); }
+KERNEL_EXPORT(0x323, XeCryptSha512Update) { return UpdateSha512(a); }
+KERNEL_EXPORT(0x318, XeCryptSha384Final) { return EndSha512(a, 48); }
+KERNEL_EXPORT(0x324, XeCryptSha512Final) { return EndSha512(a, 64); }
 
-KERNEL_EXPORT(0x12B, RtlImageXexHeaderField) { return HeaderField(a[0], a[1]); }
-
+// the signature is the hash itself: always this console's
 namespace {
 
-// no xbdm module: titles see no debug monitor
-uint32_t LibraryModule(Library lib) {
-    static uint32_t modules[2] = {};
-    static std::mutex lock;
-    if (lib != Library::Kernel && lib != Library::Xam) return 0;
-    std::lock_guard<std::mutex> guard(lock);
-    uint32_t& m = modules[uint32_t(lib)];
-    if (!m) m = mem::AllocSystem(kLdrSize, 16);
-    return m;
-}
-
-Library ModuleLibrary(uint32_t handle) {
-    if (handle && handle == LibraryModule(Library::Kernel)) return Library::Kernel;
-    if (handle && handle == LibraryModule(Library::Xam)) return Library::Xam;
-    return Library::Unknown;
-}
-
-uint32_t ModuleByName(const std::string& name) {
-    if (name.empty()) return g_title_module;
-    Library lib = LibraryFromName(name.c_str());
-    if (lib != Library::Unknown) return LibraryModule(lib);
-    bool image = name.size() > 4 && name.compare(name.size() - 4, 4, ".xex") == 0;
-    return image ? g_title_module : 0;
-}
+constexpr uint32_t kSignatureBytes = 0x228;
+constexpr uint32_t kSignedHashBytes = 20;
 
 }  // namespace
 
-KERNEL_EXPORT(0x195, XexGetModuleHandle) {
-    std::string name = a[0] ? ReadCString(a[0]) : std::string();
-    uint32_t handle = ModuleByName(name);
-    if (a[1]) W32(a[1], handle);
-    if (!handle) LOGR("XexGetModuleHandle %s: no such module", name.c_str());
-    return handle ? kSuccess : kObjectNameNotFound;
+// (hash, signature out)
+KERNEL_EXPORT(0x256, XeKeysConsolePrivateKeySign) {
+    std::memset(HostPtr(a[1]), 0, kSignatureBytes);
+    std::memcpy(HostPtr(a[1]), HostPtr(a[0]), kSignedHashBytes);
+    return 1;
 }
 
-KERNEL_EXPORT(0x199, XexLoadImage) {
-    std::string name = a[0] ? ReadCString(a[0]) : std::string();
-    Library lib = LibraryFromName(name.c_str());
-    uint32_t handle = lib == Library::Unknown ? 0 : LibraryModule(lib);
-    if (a[3]) W32(a[3], handle);
-    if (!handle) LOGR("XexLoadImage %s: not a system library", name.c_str());
-    return handle ? kSuccess : kObjectNameNotFound;
-}
-
-KERNEL_EXPORT(0x1A1, XexUnloadImage) {
-    if (ModuleLibrary(a[0]) != Library::Unknown) return kSuccess;
-    LOGR("XexUnloadImage %08X: not a system library", a[0]);
-    return kInvalidHandle;
-}
-
-KERNEL_EXPORT(0x197, XexGetProcedureAddress) {
-    uint32_t address = ExportAddress(ModuleLibrary(a[0]), a[1]);
-    if (a[2]) W32(a[2], address);
-    if (!address) LOGR("XexGetProcedureAddress %08X ordinal 0x%X: not found", a[0], a[1]);
-    return address ? kSuccess : kObjectNameNotFound;
-}
-
-KERNEL_EXPORT(0x194, XexCheckExecutablePrivilege) {
-    LOGR("XexCheckExecutablePrivilege %u", a[0]);
-    return 0;
+// (hash, signature, signed by this console out)
+KERNEL_EXPORT(0x257, XeKeysConsoleSignatureVerification) {
+    bool ours = std::memcmp(HostPtr(a[0]), HostPtr(a[1]), kSignedHashBytes) == 0;
+    if (a[2]) W32(a[2], ours);
+    return ours;
 }
 
 // reports digital 5.1
@@ -724,5 +844,31 @@ KERNEL_EXPORT(0x1FF, XAudioGetSpeakerConfig) {
     if (a[0]) W32(a[0], kDolbyDigital);
     return kSuccess;
 }
+
+// the ducker lowers the game under voice chat, never here
+KERNEL_EXPORT(0x34D, XAudioEnableDucker) { return kSuccess; }
+
+KERNEL_EXPORT(0x350, XAudioGetDuckerLevel) {
+    ctx.f[1] = 1.0;
+    return kSuccess;
+}
+
+KERNEL_EXPORT(0x351, XAudioGetDuckerThreshold) {
+    ctx.f[1] = std::numeric_limits<float>::max();
+    return kSuccess;
+}
+
+namespace {
+
+uint32_t DuckerMilliseconds(PPCContext& ctx) {
+    ctx.f[1] = 1.0;
+    return kSuccess;
+}
+
+}  // namespace
+
+KERNEL_EXPORT(0x353, XAudioGetDuckerAttackTime) { return DuckerMilliseconds(ctx); }
+KERNEL_EXPORT(0x355, XAudioGetDuckerReleaseTime) { return DuckerMilliseconds(ctx); }
+KERNEL_EXPORT(0x357, XAudioGetDuckerHoldTime) { return DuckerMilliseconds(ctx); }
 
 }  // namespace kernel

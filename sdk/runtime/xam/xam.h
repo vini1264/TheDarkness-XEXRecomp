@@ -16,6 +16,7 @@ enum : uint32_t {
     kErrorInvalidParameter = 87,
     kErrorInsufficientBuffer = 122,
     kErrorAlreadyExists = 183,
+    kErrorIoIncomplete = 996,
     kErrorIoPending = 997,
     kErrorDeviceNotConnected = 1167,
     kErrorNotFound = 1168,
@@ -36,6 +37,7 @@ inline constexpr char kGamertag[] = "Player";
 
 // XOVERLAPPED completes before returning ERROR_IO_PENDING
 uint32_t Complete(uint32_t overlapped, uint32_t result, uint32_t length = 0);
+uint32_t Complete(uint32_t overlapped, uint32_t result, uint32_t length, uint32_t extended_error);
 
 struct Enumerator : kernel::Object {
     uint32_t item_size = 0;
@@ -57,6 +59,8 @@ bool InNetSession();
 void MountContent(uint32_t type, const std::string& host);
 // installs DLC packages from dir
 void InstallContent(const std::string& dir);
+// the full version when there is no package
+void ReadLicense(const std::string& dir);
 void SplitContent(uint32_t type, const std::string& prefix, const std::string& host);
 
 constexpr uint32_t kAppMusicPlayer = 0xFA;
@@ -78,7 +82,8 @@ struct Achievement {
     uint64_t unlocked = 0;  // 0 while locked
 };
 bool AchievementsMessage(uint32_t message, uint32_t args, uint32_t& result);
-std::vector<Achievement> Achievements();
+// UTF-8 (app::Language), English as fallback
+std::vector<Achievement> Achievements(uint32_t language = 1);
 std::vector<uint8_t> AchievementImage(uint32_t image);
 std::vector<uint16_t> TakeUnlocked();
 void ResetAchievements();

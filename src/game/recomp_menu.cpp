@@ -85,7 +85,7 @@ const Item kDisplay[] = {
      [](int i) {
          std::vector<app::Monitor> monitors = app::Monitors();
          if (i < 0 || i >= int(monitors.size())) return;
-         S().monitor = monitors[i].number;
+         S().monitor = monitors[i].device;
          app::ApplyDisplay();
      },
      [](int i) -> std::string {
@@ -93,7 +93,7 @@ const Item kDisplay[] = {
          if (i < 0 || i >= int(monitors.size())) return "";
          // no "(Primary)": too wide for the column
          const app::Monitor& m = monitors[i];
-         return std::to_string(m.number) + ": " + std::to_string(m.width) + "x" + std::to_string(m.height);
+         return std::to_string(m.number) + ": " + std::to_string(m.desktop.width) + "x" + std::to_string(m.desktop.height);
      },
      [] { return int(app::Monitors().size()); }},
     {"DISPLAYMODE", "Display mode", 3, [] { return int(S().display_mode); },
@@ -130,6 +130,11 @@ const Item kDisplay[] = {
      },
      [](int i) -> std::string { return kAspectNames[i]; }},
     {"VSYNC", "VSync", 2, [] { return int(S().vsync); }, [](int i) { S().vsync = i != 0; }, nullptr},
+    {"HDR", "HDR", 2, [] { return int(S().hdr_output); },
+     [](int i) {
+         if (gpu::HdrOn()) S().hdr_output = i != 0;
+     },
+     [](int i) -> std::string { return !gpu::HdrOn() ? "Unavailable" : i ? "On" : "Off"; }},
     {"FPSCAP", "Frame rate limit", 7, [] { return IndexOf(kCaps, S().fps_cap); },
      [](int i) { S().fps_cap = kCaps[i]; }, [](int i) -> std::string { return kCapNames[i]; }},
     {"FPSCOUNTER", "FPS counter", 2, [] { return int(options::fps_counter); },
@@ -161,14 +166,14 @@ const Item kGraphics[] = {
 const Item kGame[] = {
     {"LANGUAGE", "Language (restart)", 1,
      [] {
-         const std::vector<app::GameLanguage>& list = app::Languages();
+         std::vector<app::GameLanguage> list = app::LanguageFiles();
          for (size_t i = 0; i < list.size(); i++)
              if (list[i].id == S().language) return int(i) + 1;
          return S().language ? -1 : 0;
      },
-     [](int i) { S().language = i ? app::Languages()[i - 1].id : 0; },
-     [](int i) -> std::string { return i ? app::Languages()[i - 1].name : "System"; },
-     [] { return int(app::Languages().size()) + 1; }},
+     [](int i) { S().language = i ? app::LanguageFiles()[i - 1].id : 0; },
+     [](int i) -> std::string { return i ? app::LanguageFiles()[i - 1].name : "System"; },
+     [] { return int(app::LanguageFiles().size()) + 1; }},
     {"MOUSESENS", "Mouse sensitivity", 14, [] { return Nearest(kSens, options::mouse_sensitivity); },
      [](int i) { options::mouse_sensitivity = kSens[i]; },
      [](int i) -> std::string {
@@ -212,6 +217,7 @@ struct State {
 };
 State g_state[3][8];
 uint32_t g_opt = 0;
+bool g_hdr_on = false;
 
 void Add(Guest& g, uint32_t parent, std::initializer_list<std::pair<const char*, std::string>> values) {
     uint32_t window = NewChild(g, parent, "WINDOW", nullptr);
@@ -398,6 +404,10 @@ void Sync(PPCContext& ctx, uint8_t* base, uint32_t opt) {
     if (!lock.owns_lock()) return;
     if (opt != g_opt) {
         g_opt = opt;
+        ProfileLoaded();
+    }
+    if (g_hdr_on != gpu::HdrOn()) {  // its text changes with Windows' HDR
+        g_hdr_on = !g_hdr_on;
         ProfileLoaded();
     }
     Guest g(ctx, base);

@@ -101,7 +101,9 @@ struct DrawArgs {
     uint32_t index_endian = 0;
     int32_t base_vertex = 0;
     const StreamFetch* streams = nullptr;
+    StreamFetch corners;  // tessellated: the shader's last fetch
     bool fenced = false;  // kept until a fence past the draw passes
+    bool both_faces = false;  // quads made from a rectangle list: the console culls no rectangle
     uint64_t fences = 0;
 };
 
@@ -118,8 +120,12 @@ struct ResolveArgs {
     int32_t dst_y = 0;
     uint32_t dst_faces = 1;  // 6 for a cube
     uint32_t dst_face = 0;
+    uint32_t dst_levels = 1;  // the texture's mip levels
+    uint32_t dst_level = 0;
     bool swap = false;
     int32_t exp_bias = 0;  // scaled by 2^this
+    uint32_t dst_number = 0;  // RB_COPY_DEST_INFO number: 0 unorm, 1 snorm, 2 uint, 3 sint, 7 float
+    int32_t dst_exp_adjust = 0;  // the destination fetch's, integer texels read times 2 to it
     uint32_t clear = 0;
     float clear_color[4] = {};
     float clear_z = 1;

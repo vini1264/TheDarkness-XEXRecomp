@@ -30,6 +30,7 @@ constexpr uint32_t kImageSize = 0x004;
 constexpr uint32_t kImageFlags = 0x10C;
 constexpr uint32_t kLoadAddress = 0x110;
 constexpr uint32_t kFileKey = 0x150;
+constexpr uint32_t kExportTable = 0x160;
 
 enum Encryption : uint16_t { kPlain = 0, kEncrypted = 1 };
 enum Compression : uint16_t { kStored = 0, kBasic = 1, kNormal = 2, kDelta = 3 };
@@ -393,6 +394,7 @@ void ReadImage(const Reader& r, Image& img) {
     img.module_flags = r.U32(kModuleFlags);
     img.image_flags = r.U32(security + kImageFlags);
     img.base = r.U32(security + kLoadAddress);
+    if (r.Has(security, kExportTable + 4)) img.exports = r.U32(security + kExportTable);
     r.Header(kImageBase, img.base);
     ReadSections(img);
     ReadLibraries(r, img);

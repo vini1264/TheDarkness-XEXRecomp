@@ -21,6 +21,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "gpu/shaders.h"
@@ -87,6 +88,16 @@ inline uint32_t EdramColorFormat(uint32_t f) {
     return f;
 }
 
+// RB_COLOR_INFO formats
+constexpr uint32_t kColor2_10_10_10 = 2;
+constexpr uint32_t kColor2_10_10_10Float = 3;
+
+// a float target copied out through its integer form
+inline bool RawResolve(const State& s, const ResolveArgs& r, bool depth, uint32_t held_format) {
+    if (depth || held_format != kColor2_10_10_10Float) return false;
+    return EdramColorFormat(Bits(ColorInfo(s, r.source), 16, 4)) == kColor2_10_10_10;
+}
+
 // only bits the pipeline reads, so pipelines aren't made per value
 inline uint32_t PipelineDepthControl(uint32_t c) {
     uint32_t used = 0;
@@ -107,6 +118,36 @@ inline bool DeepFetch(const TextureBinding& b, const xenos::TextureFetch& t) {
     return b.dimension == uint8_t(xenos::Dimension::D2) && t.dimension == xenos::Dimension::D3;
 }
 
+// the instruction's filters override the fetch constant's
+inline bool PointFiltered(const TextureBinding& b, const xenos::TextureFetch& t) {
+    uint32_t mag = b.mag != kFilterFromFetch ? b.mag : t.mag_filter;
+    uint32_t min = b.min != kFilterFromFetch ? b.min : t.min_filter;
+    return !(mag & 1) && !(min & 1);
+}
+
+// resolved textures and their shift (resolved_ps)
+struct ResolveShift {
+    uint32_t slots = 0;
+    uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
+    uint32_t depth = 0;  // of point, depth textures (DrawConstants::depth_ps)
+    float shift = 0;
+};
+
+// below scale 1 the shift is negative, for whole texels at 1:1
+inline void AddResolve(ResolveShift& r, uint32_t slot, float scale, bool point, bool depth = false) {
+    r.slots |= 1u << slot;
+    if (point) r.point |= 1u << slot;
+    if (point && depth) r.depth |= 1u << slot;
+    r.shift = (scale - 1) / 2;
+}
+inline void AddResolves(ResolveShift& r, const ResolveShift& slot) {
+    if (!slot.slots) return;
+    r.slots |= slot.slots;
+    r.point |= slot.point;
+    r.depth |= slot.depth;
+    r.shift = slot.shift;
+}
+
 inline uint32_t PhysicalOf(uint32_t address) { return address & (mem::kPhysicalSize - 1); }
 
 // target height comes from the scissor
@@ -122,9 +163,9 @@ inline uint64_t TargetMapKey(uint32_t base, uint32_t format, uint32_t samples, b
     return k ^ key * 0x9E3779B97F4A7C15ull;
 }
 
-// pixel in the rect by its centre, so tiles meet without a gap
+// host pixel i is title i / scale, so tiles meet
 inline RECT HostRect(const Rect& r, float scale) {
-    auto edge = [scale](int32_t v) { return LONG(std::ceil(v * scale - 0.5f)); };
+    auto edge = [scale](int32_t v) { return LONG(std::ceil(v * scale)); };
     return {edge(r.x1), edge(r.y1), edge(r.x2), edge(r.y2)};
 }
 
@@ -135,10 +176,13 @@ struct IndexRange {
 
 template <class F>
 void EachSpan(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels, F f) {
-    const xenos::FormatInfo& fi = xenos::Info(t.format);
-    for (const xenos::Level& l : levels) {
-        uint64_t bytes = uint64_t(l.pitch_blocks) * l.rows_blocks * fi.bytes;
-        uint64_t total = l.face_stride ? uint64_t(l.face_stride) * (t.depth - 1) + bytes : bytes;
+    for (size_t i = 0; i < levels.size();) {
+        const xenos::Level& l = levels[i];
+        uint64_t bytes = 0;
+        for (; i < levels.size() && levels[i].address == l.address; i++) {  // packed tail
+            bytes = std::max<uint64_t>(bytes, levels[i].bytes);
+        }
+        uint64_t total = uint64_t(l.face_stride) * (t.depth - 1) + bytes;
         f(l.address, uint32_t(std::min<uint64_t>(total, UINT32_MAX - l.address)));
     }
 }
@@ -187,7 +231,6 @@ constexpr uint32_t kBmpInfoBytes = 40;
 // jobs on the workers: Run with the caller, or Start then Wait
 class WorkPool {
 public:
-    // a worker per physical core but the caller's
     WorkPool() {
         uint32_t workers = std::max(2u, kernel::HostCoreCount()) - 1;
         // raised like the render thread
@@ -271,7 +314,9 @@ void WriteBmp(const std::filesystem::path& path, uint32_t w, uint32_t h, const s
 uint64_t SpanHash(const void* data, size_t n, uint64_t seed);
 uint64_t GuestHash(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels);
 DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t);
-void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32]);
+// flat, deep and gamma masks of the stage's fetches
+void FlatFetches(const State& s, const ShaderInfo& info, bool flat[32], bool deep[32], uint8_t gamma[32]);
+void FillFetchLayouts(const DrawArgs& a, const ShaderInfo& vs, FetchLayouts& out);
 void ExpAdjusts(const State& s, const ShaderInfo& info, int8_t adjust[32], uint8_t mask[32]);
 
 struct GammaRamp {
@@ -285,15 +330,24 @@ struct GammaRamp {
     }
 };
 Rect GuestScissor(const State& s, uint32_t w, uint32_t h);
+// host format and the resolve pass's ints
+bool IntegerResolve(const ResolveArgs& r, DXGI_FORMAT& held, float ints[4]);
 void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float scale, DrawConstants& c);
+// a point list drawn as quads: its size and limits
+void FillPointConstants(const State& s, DrawConstants& c);
 bool DirectTopology(uint32_t prim, D3D_PRIMITIVE_TOPOLOGY& topo);
 IndexRange CopyIndices16(const uint8_t* in, uint32_t count, bool swap, uint32_t* out);
 IndexRange CopyIndices32(const uint8_t* in, uint32_t count, xenos::Endian e, uint32_t* out);
+// to guest memory; with a pool, bands in parallel
 void WriteTexels(const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t);
+void WriteTexels(WorkPool& pool, const uint8_t* p, uint32_t row_pitch, float scale, const xenos::TextureFetch& t);
 
 void CapState(FILE* out, const State& s);
 void CapFetch(FILE* out, const uint32_t fetch[6], const xenos::TextureFetch& t);
 void CapConstants(FILE* out, const char* stage, const uint8_t* be, const ShaderInfo& info);
 void CapStreams(FILE* out, const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max);
+// F3: raw indices and vertices under buffers
+void CapBuffers(FILE* out, const std::filesystem::path& dir, uint32_t step, const DrawArgs& a, const ShaderInfo& vs,
+                uint32_t min, uint32_t max);
 
 }  // namespace gpu

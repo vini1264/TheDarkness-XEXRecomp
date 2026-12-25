@@ -1,0 +1,129 @@
+# XDK 2.0.7645 data layout the host reads, emitted as XDK_<name> in image_symbols.h. Addresses below
+# 82200000 are a second image's, linked with the same library
+[layout]
+# the device: fetch constants (32 x 6 dwords), float constants (vertex 256 float4 then pixel 256), bools, loops
+# constants a draw must send (DrawIndexedVertices 82C4B938): vertex then pixel, a bit per 4 registers, top bit first
+Device_ConstantsDirty = 0x0
+Device_FetchConstants = 0x480
+Device_VsConstants = 0x780
+Device_BoolConstants = 0x2780
+Device_LoopConstants = 0x27A0
+# the register shadow, a bank per 0x80 registers from 0x2000 (draw flush 82C4B938, Resolve 82C4C508)
+Device_Reg2000 = 0x2880
+Device_Reg2080 = 0x28C0
+Device_Reg2100 = 0x28CC
+Device_Reg2180 = 0x2920
+Device_Reg2200 = 0x2934
+Device_Reg2280 = 0x2964
+Device_Reg2300 = 0x29B8
+Device_Reg2380 = 0x2A50
+# fences: writeback block pointer ([0] last fence passed), next fence, flags (bit 1 fences written by the CPU)
+Device_Writeback = 0x2A90
+Device_Fence = 0x2A9C
+Device_GpuFlags = 0x2ABD
+Device_GpuFlagCpuFences = 2
+# the kick in MakeSpace writes the next fence (82C4E758 to 82C4DF88)
+Device_KickFences = 1
+# SetFVF 82C44328 points it at the device's own declaration; SetStreamSource 82C46A30 writes the fetch constants
+Device_VertexDeclaration = 0x2E2C
+Device_IndexBuffer = 0x3094
+Device_RenderTargets = 0x3098
+Device_DepthStencil = 0x30A8
+Device_StreamStrides = 0x30F0
+Device_PixelShader = 0x3194
+Device_VertexShader = 0x3198
+# BeginVertices 820EEDF0 leaves its draw packet's end here, DrawVerticesUP 820EF298 moves the ring write to it
+Device_VerticesEnd = 0x3484
+# the command ring: write pointer, segment end, limit, base, segment size, segment start
+Device_RingWrite = 0x30
+Device_RingSegmentEnd = 0x34
+Device_RingLimit = 0x38
+Device_RingBase = 0x3A38
+Device_RingSegment = 0x3A40
+Device_RingSegmentStart = 0x3A50
+# vertical blank (82C3D238 from InterruptHandler 82C4D6D0): callback, count (the time base after it), swaps, a queue of
+# 16 flips {front address, due count} with its read then write index after it, the lock
+Device_VblankCallback = 0x40A0
+Device_VblankCount = 0x40A4
+Device_Swaps = 0x40B8
+Device_FlipQueue = 0x40BC
+Device_VblankLock = 0x4148
+# the present interval: Reset 82C53210 copies the present parameters, this 0x34 into them
+Device_PresentInterval = 0x351C
+# the behaviour flags CreateDevice 82C3D0F0 keeps, and the one that leaves out D3D's hardware threads (82C5C5B0)
+Device_CreateFlags = 0x5DAC
+Device_NoHardwareThreads = 0x100
+# predicated tiling (BeginTiling 82C4AAE8, EndTiling 82C4AE68, SetPredication 82C4A978): flags byte and its tiling
+# bit, tile count, tile rects (16 bytes each) and their top left aligned to 32 (8 bytes each); ClearF 82C3F2D8 sizes
+# to the extent (x then y) while the targets equal those saved at BeginTiling (the first target, then colour 0 to 3
+# and depth)
+Device_TilingFlags = 0x2ABC
+Device_TilingOn = 0x20
+Device_TileCount = 0x31CC
+Device_TileRects = 0x31D0
+Device_TileRectsAligned = 0x32C0
+Device_TileRectsAlignedStride = 8
+Device_TilingTargets = 0x31B4
+Device_TilingExtent = 0x337C
+Texture_FetchConstant = 0x1C
+# a 48 byte surface (GetSurfaceLevel 82C42720): its texture, then its level in the top 4 bits of the next word
+Surface_Texture = 0x18
+# shader objects: the block listing the float literals the library has the GPU load at the draw (82C59B90), and the
+# CPU address their data offsets count from
+PixelShader_Literals = 0x28
+PixelShader_LiteralBase = 0x18
+VertexShader_Literals = 0x368
+VertexShader_LiteralBase = 0x20
+# shader objects: the container's copy and the microcode (pixel 82C442B0 and 82C43B78, vertex 82C442E8 and 82C43D70);
+# titles place their shaders with these, so the host reads the object at its first draw
+PixelShader_Container = 0x28
+PixelShader_Code = 0x18
+VertexShader_Container = 0x368
+VertexShader_Code = 0x20
+VertexDeclaration_Count = 0x18
+VertexDeclaration_Elements = 0x34
+# index buffer: format (bit 31 32 bit indices, endian at 29), CPU address
+IndexBuffer_Format = 0x0
+IndexBuffer_Address = 0x18
+IndexBuffer_Endian = 29
+Query_Type = 0x4
+# shader containers (0x102A11xx): the header field holding the info block's offset, then the info block
+Shader_Magic = 0x102A11
+Shader_Info = 0x18
+ShaderInfo_Code = 0x0
+ShaderInfo_CodeSize = 0x4
+ShaderInfo_ProgramControl = 0x8
+ShaderInfo_ContextMisc = 0xC
+ShaderInfo_Interpolators = 0x14
+PixelInfo_Inputs = 0x20
+VertexInfo_Skip = 0x18
+VertexInfo_ElementCount = 0x1C
+VertexInfo_OutputCount = 0x20
+VertexInfo_Elements = 0x24
+# XAudio source voice types past 1 (16 bit PCM): float, 8 bit PCM, XMA. CreateSourceVoice 82F38850 and all it runs
+# compare the same numbers as 7978's
+XAudio_SourceFloat = 0
+XAudio_SourcePcm8 = 2
+XAudio_SourceXma = 4
+# a packet starts at the place set before it plays (82F47690)
+XAudio_PlaceBeforeStart = 1
+
+# voices as guest objects: vtable slots read from the wrappers, the source part at +0x4C
+XAudio_VoiceSourcePart = 0x4C
+XAudioVoiceSlot_AddRef = 0x4
+XAudioVoiceSlot_Release = 0x8
+XAudioVoiceSlot_SetEffectState = 0x18
+XAudioVoiceSlot_SetEffectParam = 0x20
+XAudioVoiceSlot_SetVoiceOutput = 0x24
+XAudioVoiceSlot_SetVoiceOutputVolume = 0x28
+XAudioVoiceSlot_GetVoiceState = 0x30
+XAudioVoiceSlot_Stop = 0x3C
+XAudioVoiceSlot_SetVolume = 0x5C
+XAudioSourceSlot_SubmitPacket = 0x1C
+XAudioSourceSlot_SubmitBuffer = 0x24
+XAudioSourceSlot_Discontinuity = 0x38
+XAudioSourceSlot_GetPacketPosition = 0x3C
+XAudioSourceSlot_SetPacketPosition = 0x40
+XAudioSourceSlot_SetPacketLoopCount = 0x48
+XAudioSourceSlot_GetStreamPosition = 0x50
+XAudioSourceSlot_SetPitch = 0x60

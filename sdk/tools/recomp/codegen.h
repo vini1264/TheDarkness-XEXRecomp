@@ -46,14 +46,15 @@ struct Canonical {
 
 class CodeGen {
 public:
-    CodeGen(const Analysis& an, std::filesystem::path out, const Canonical* canon = nullptr)
-        : an_(an), out_(std::move(out)), canon_(canon) {}
+    CodeGen(const Analysis& an, std::filesystem::path out, const Canonical* canon = nullptr, bool module = false)
+        : an_(an), out_(std::move(out)), canon_(canon), module_(module) {}
     bool Run();
 
 private:
     const Analysis& an_;
     std::filesystem::path out_;
     const Canonical* canon_;
+    bool module_;  // a DLL of the title's own: no host side but its tables
     std::map<uint32_t, uint32_t> import_slots_;
     uint32_t code_base_ = 0;
     uint32_t code_words_ = 0;
@@ -73,12 +74,15 @@ private:
     std::map<uint32_t, Sync> label_out_;
     std::string body_;
     std::set<uint32_t> jumps_;
+    bool to_context_ = false;   // r1 comes from a saved context, blr may go elsewhere
+    std::vector<uint32_t> resume_at_;  // emitting the function entered at these, not at its start
     bool unknown_calls_ = false;
     std::vector<uint32_t> callees_;
     uint32_t callee_ = 0;
     const RegSet* hook_regs_ = nullptr;
     std::set<uint32_t> reloads_;
     std::set<uint32_t> exact_called_;
+    std::map<uint32_t, uint32_t> resume_points_;  // where an exception can go on, to its function
     std::set<uint32_t> local_;
     size_t insn_count_ = 0;
     std::map<std::string, size_t> unimpl_;
@@ -115,6 +119,10 @@ private:
     const Summary* Exact(uint32_t target) const;
     bool BeginFunction(uint32_t entry);
     std::string EmitFunction(uint32_t entry);
+    std::vector<uint32_t> ResumePoints(uint32_t entry) const;
+    std::string EmitResume(uint32_t entry);
+    std::string ResumeTable() const;
+    bool LoadsContext() const;
     bool SmallBody(uint32_t entry) const;
     std::string EmitLocalCopy(uint32_t entry);
     std::string EmitImport(uint32_t entry, uint32_t slot);
@@ -133,6 +141,9 @@ private:
                       const std::vector<uint32_t>& absent) const;
     std::string SymbolTable(const std::vector<uint32_t>& absent) const;
     mutable std::string symbols_key_;  // exe and DLL agree on it
+    std::string ImageTables(const std::vector<uint32_t>& funcs) const;
+    void WriteStats(const std::vector<uint32_t>& funcs) const;
+    void WriteModuleTables(const std::vector<uint32_t>& funcs) const;
     void WriteDefs() const;
     void WriteHostBodies(const std::vector<uint32_t>& stubs, const std::vector<uint32_t>& absent) const;
 
@@ -141,6 +152,8 @@ private:
     std::string BranchCond(const ppc::Insn& i);
     std::string Jump(uint32_t from, uint32_t to);
     std::string TailCall(uint32_t to);
+    std::string CallPointer(const std::string& target) const;
+    std::string CallImport(uint32_t slot) const;
     void EmitCall(const ppc::Insn& i, uint32_t target);
     void EmitHelper(uint32_t entry, bool tail);
     void EmitIndirect(const ppc::Insn& i);

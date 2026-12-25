@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -46,11 +47,13 @@ enum : uint32_t {
     kObjectPathNotFound = 0xC000003A,
     kMutantNotOwned = 0xC0000046,
     kSemaphoreLimitExceeded = 0xC0000047,
+    kInvalidImageFormat = 0xC000007B,
     kNotADirectory = 0xC0000103,
     kFileIsADirectory = 0xC00000BA,
     kNotSupported = 0xC00000BB,
     kDeviceNotConnected = 0xC000009D,
     kCannotDelete = 0xC0000121,
+    kDllInitFailed = 0xC0000142,
 };
 
 extern uint8_t* g_base;
@@ -89,6 +92,9 @@ inline void AtomicStore32(uint32_t va, uint32_t v) {
 
 std::string ReadAnsiString(uint32_t str);
 std::string ReadCString(uint32_t va, size_t max = 4096);
+
+// first: the format's argument, its values follow
+std::string FormatGuest(PPCContext& ctx, uint32_t first);
 
 // r3-r10, then stack slots at r1 + 0x54
 constexpr uint32_t kRegisterArgs = 8;
@@ -155,12 +161,14 @@ void SetSignal(Object& o, int32_t v);
 uint32_t Wait(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout_100ns, bool alertable);
 int32_t SetEvent(Object& o);
 int32_t ResetEvent(Object& o);
+int32_t PulseEvent(Object& o);  // releases the threads that wait now and leaves the event cleared
 int32_t ReleaseSemaphore(Object& o, int32_t count, uint32_t& status);
 int32_t ReleaseMutant(Object& o, uint32_t& status);
-int64_t Now100ns();  // 100 ns since 1601
-int64_t GuestNs();  // stops while held
+int64_t Now100ns();                     // 100 ns since 1601
+int64_t GuestNs();                      // stops while held
 void HoldGuestTime(bool held);
 int64_t ToDeadline(int64_t due_100ns);
+void InitDpc(uint32_t dpc, uint32_t routine, uint32_t context);  // as KeInitializeDpc
 void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2);
 struct Thread;
 struct TimerApc {
@@ -181,14 +189,14 @@ struct Thread : Object {
     uint32_t tls = 0;
     uint32_t exit_code = 0;
     std::atomic<uint8_t> processor{0};
-    int priority = 0;
+    std::atomic<int> priority{0};  // steps over the title's normal
     std::atomic<int> suspend{0};
     std::mutex apc_lock;
     std::deque<std::array<uint32_t, 4>> apcs;
     std::condition_variable resume_cv;
     std::vector<uint32_t> tls_slots;
     PPCContext* ctx = nullptr;
-    void* host = nullptr;
+    std::atomic<void*> host{nullptr};
     Thread() : Object(ObjType::Thread) {}
 };
 using ThreadRef = std::shared_ptr<Thread>;
@@ -215,14 +223,15 @@ uint32_t Suspend(Thread& t);
 void SuspendPoint();
 void SetProcessor(Thread& t, uint8_t processor);
 void SleepHost(int64_t ns);
-void RaiseHostThread();
 // above normal for threads a frame waits on
 void RaiseFrameThread();
+void SetPriority(Thread& t, int priority);
 void UseHostCores();
 uint32_t HostCoreCount();
 bool RunApcs(Thread& t);
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3);
 std::vector<ThreadRef> Threads();
+std::vector<ObjectRef> WaitsOn(const Thread& t);  // what its kernel wait blocks on, empty while it runs
 
 // console paths to host folders or the disc image
 void MountDefaults(const std::string& game_dir, const std::string& data_dir);
@@ -240,6 +249,8 @@ bool ReadGameFile(const std::string& console_path, std::vector<uint8_t>& out);
 void InitKernelData(const xex::Image& img);
 constexpr uint32_t kCriticalSectionSize = 0x1C;
 void InitCriticalSection(uint32_t cs);
+void PutTitleModule(const xex::Image& img);  // the module XexExecutableModuleHandle points at
+void BindImportVariables(const xex::Image& img);
 uint32_t XexHeaderField(uint32_t key);  // 0 when absent
 
 // loads, patches and starts the image
@@ -253,7 +264,13 @@ bool TitleUpdated();
 bool ExecutableExists(const char* exe);
 inline std::atomic<bool> g_relaunching{false};
 
+struct GuestFrame {
+    uint32_t at;
+    uint32_t returns_to;
+};
+std::vector<GuestFrame> GuestStack(const PPCContext& ctx, int frames);
 void LogGuestStack(PPCContext& ctx, int frames);
+void WriteState(const std::filesystem::path& dir);  // F3: threads.txt, memory.txt and memory.bin
 uint32_t CurrentProcessor();  // 0 to 5
 
 }  // namespace kernel

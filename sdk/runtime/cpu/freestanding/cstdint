@@ -1,5 +1,5 @@
 #pragma once
-// Stand-ins for the headers ppc_ops.h includes (no CRT)
+// The game code is built without a C library: these stand in for the few headers ppc_ops.h includes
 
 using int8_t = __INT8_TYPE__;
 using int16_t = __INT16_TYPE__;

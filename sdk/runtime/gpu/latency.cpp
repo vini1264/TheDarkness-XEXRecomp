@@ -28,7 +28,7 @@ using Ms = std::chrono::duration<double, std::milli>;
 
 constexpr uint64_t kTracked = 8;
 constexpr double kSmoothing = 0.1;
-constexpr double kEarly = 0.1;  // lands early by this share so the GPU never idles
+constexpr double kEarly = 0.1;       // lands early by this share so the GPU never idles
 constexpr Ms kMaxWait{50.0};
 constexpr Ms kStaleStart{100.0};
 

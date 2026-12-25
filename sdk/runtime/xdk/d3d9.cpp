@@ -12,7 +12,9 @@
 #include <cmath>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -23,12 +25,14 @@
 
 #include "app/app.h"
 #include "gpu/backend.h"
+#include "gpu/capture.h"
 #include "gpu/compiler.h"
 #include "gpu/recipes.h"
 #include "xdk/shader_files.h"
 #include "gpu/xenos_format.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
+#include "xdk/d3d9.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
 
@@ -165,7 +169,7 @@ void RequireLayout() {
 #if HAS_D3DDevice_BeginVertices || HAS_D3DDevice_BeginIndexedVertices
     XDK_REQUIRE("d3d9", XDK_KEY(Device_VerticesEnd));
 #endif
-#if HAS_D3DDevice_GpuLoadShaderConstantF4
+#if HAS_D3DDevice_GpuLoadShaderConstantF4 || HAS_D3DDevice_GpuBeginShaderConstantF4
     XDK_REQUIRE("d3d9", XDK_KEY(Device_ConstantsDirty));
 #endif
 #if HAS_D3DDevice_QueryBufferSpace
@@ -326,7 +330,7 @@ ShaderEntry* FindShader(uint32_t object, bool vertex) {
     return it != g_shaders.end() && it->second.shader ? &it->second : nullptr;
 }
 
-// pixel inputs link to vertex exports as the library's linker does (827448F8)
+// as the library's linker (827448F8)
 void Link(const ShaderEntry& vs, const ShaderEntry* ps, gpu::ShaderOptions& link) {
     bool taken[16] = {};
     bool linked[16] = {};
@@ -382,7 +386,7 @@ gpu::Rect SelectedTiles() {
     return whole ? gpu::Rect{} : area;
 }
 
-// Tile copies: a resolve of one tile is kept per tile; tiles are drawn apart
+// A resolve is kept per tile
 constexpr uint32_t kTileCopyShift = 29;
 constexpr size_t kMaxTileCopies = 7;
 
@@ -529,6 +533,24 @@ bool TableStream(uint32_t dev, uint32_t stream, gpu::StreamFetch& sf) {
     return true;
 }
 
+// no declaration element: the instruction's own fetch
+void InstructionStream(uint32_t dev, const gpu::VertexFetch& vf, uint32_t up_data, uint32_t up_bytes, bool up,
+                       gpu::StreamFetch& sf) {
+    constexpr uint32_t kIdentitySwizzle = 0x688;  // x y z w
+    sf.fetch = {vf.offset, vf.stride, vf.format, kIdentitySwizzle};
+    if (up) {
+        sf.data = static_cast<const uint8_t*>(HostPtr(up_data));
+        sf.size = up_bytes;
+        sf.endian = 2;
+        return;
+    }
+    uint32_t d0 = R32(dev + kDevFetch + vf.fetch * 8);
+    uint32_t d1 = R32(dev + kDevFetch + vf.fetch * 8 + 4);
+    sf.data = GpuBytes(d0 & ~3u);
+    sf.endian = d1 & 3;
+    sf.size = (d1 >> 2 & 0xFFFFFF) * 4;
+}
+
 void Streams(uint32_t dev, ShaderEntry& vs, uint32_t up_data, uint32_t up_bytes, uint32_t up_stride,
              std::vector<gpu::StreamFetch>& out) {
     auto bytes = [](uint32_t address) { return static_cast<const uint8_t*>(HostPtr(address)); };
@@ -540,7 +562,10 @@ void Streams(uint32_t dev, ShaderEntry& vs, uint32_t up_data, uint32_t up_bytes,
         gpu::StreamFetch& sf = out[k];
         sf.fetch.swizzle = 0x688;
         int32_t element = decl ? vs.decl_elements[k] : -1;
-        if (element < 0) continue;
+        if (element < 0) {
+            InstructionStream(dev, info.fetches[k], up_data, up_bytes, up_stride != 0, sf);
+            continue;
+        }
         DeclElement de = ReadElement(decl, uint32_t(element));
         if (up_stride) {
             sf.data = bytes(up_data);
@@ -555,11 +580,181 @@ void Streams(uint32_t dev, ShaderEntry& vs, uint32_t up_data, uint32_t up_bytes,
     }
 }
 
+// the float components of a vertex format, 0 for the others
+uint32_t FloatsOf(uint32_t format) {
+    switch (xenos::TexFormat(format & 0x3F)) {
+        case xenos::TexFormat::k_32_FLOAT: return 1;
+        case xenos::TexFormat::k_32_32_FLOAT: return 2;
+        case xenos::TexFormat::k_32_32_32_FLOAT: return 3;
+        case xenos::TexFormat::k_32_32_32_32_FLOAT: return 4;
+        default: return 0;
+    }
+}
+
+// the corner of a rectangle across from a, whose neighbours are b and c
+void FourthCorner(const gpu::StreamFetch& sf, const uint8_t* a, const uint8_t* b, const uint8_t* c, uint8_t* out) {
+    std::memcpy(out, c, sf.fetch.stride);
+    bool swap = sf.endian == 2;
+    auto read = [&](const uint8_t* from) {
+        uint32_t v;
+        std::memcpy(&v, from + sf.fetch.address, 4);
+        return std::bit_cast<float>(swap ? __builtin_bswap32(v) : v);
+    };
+    for (uint32_t i = 0; i < FloatsOf(sf.fetch.format); i++) {
+        uint32_t at = i * 4;
+        uint32_t v = std::bit_cast<uint32_t>(read(b + at) + read(c + at) - read(a + at));
+        v = swap ? __builtin_bswap32(v) : v;
+        std::memcpy(out + sf.fetch.address + at, &v, 4);
+    }
+}
+
+// three corners a rectangle, the fourth is derived
+void RectsToQuads(gpu::DrawArgs& a, std::vector<gpu::StreamFetch>& streams, std::vector<uint8_t>& vertices) {
+    if (a.prim != gpu::kPrimRectList || a.indices) return;
+    uint32_t rects = a.count / 3;
+    size_t total = 0;
+    for (const gpu::StreamFetch& sf : streams) total += size_t(rects) * 4 * sf.fetch.stride;
+    std::vector<uint8_t> quads(total);
+    uint8_t* to = quads.data();
+    for (gpu::StreamFetch& sf : streams) {
+        uint32_t stride = sf.fetch.stride;
+        if (!sf.data || !stride) continue;
+        uint8_t* first = to;
+        for (uint32_t i = 0; i < rects; i++, to += 4 * stride) {
+            uint64_t at = uint64_t(a.start + i * 3) * stride;
+            if (at < sf.first || at + 3 * stride > sf.size) continue;
+            const uint8_t* from = sf.data + (at - sf.first);
+            std::memcpy(to, from, 2 * stride);
+            FourthCorner(sf, from, from + stride, from + 2 * stride, to + 2 * stride);
+            std::memcpy(to + 3 * stride, from + 2 * stride, stride);
+        }
+        sf.data = first;
+        sf.first = 0;
+        sf.size = uint32_t(to - first);
+    }
+    vertices = std::move(quads);
+    a.prim = gpu::kPrimQuadList;
+    a.start = 0;
+    a.count = rects * 4;
+    a.fenced = false;
+    a.both_faces = true;
+}
+
+// Tessellated draws: host indices name a triangle and place
+using Indices = std::vector<uint32_t>;
+
+struct KeptCorners {
+    std::shared_ptr<const Indices> corners;  // three indices a triangle
+    uint64_t used = 0;                       // the last frame that drew them
+};
+std::mutex g_corners_lock;
+std::unordered_map<uint64_t, KeptCorners> g_corners;  // by what the title drew, under g_corners_lock
+uint64_t g_corners_frame = 0;                         // under g_corners_lock
+
+constexpr uint32_t kMaxSegments = 16;
+constexpr uint32_t kMaxPatches = 1u << (32 - gpu::kPatchShift);
+
+// a strip cut is UINT32_MAX
+[[maybe_unused]] Indices ReadIndices(const gpu::DrawArgs& d) {
+    Indices out(d.count);
+    for (uint32_t i = 0; i < d.count; i++) {
+        uint32_t v = d.start + i;
+        uint32_t cut = UINT32_MAX;
+        if (d.indices && d.index32) {
+            std::memcpy(&v, d.indices + i * 4, 4);
+            v = d.index_endian ? __builtin_bswap32(v) : v;
+        } else if (d.indices) {
+            uint16_t half;
+            std::memcpy(&half, d.indices + i * 2, 2);
+            v = d.index_endian ? __builtin_bswap16(half) : half;
+            cut = UINT16_MAX;
+        }
+        out[i] = d.indices && v == cut ? UINT32_MAX : v + uint32_t(d.base_vertex);
+    }
+    return out;
+}
+
+// the corners of each triangle of a list, strip or fan
+[[maybe_unused]] Indices CornersOf(uint32_t prim, const Indices& index) {
+    Indices out;
+    bool list = prim == gpu::kPrimTriangleList;
+    bool fan = prim == gpu::kPrimTriangleFan;
+    size_t first = 0;  // of the strip running
+    for (size_t i = 0; i + 2 < index.size(); i += list ? 3 : 1) {
+        uint32_t a = index[fan ? 0 : i];
+        uint32_t b = index[i + 1];
+        uint32_t c = index[i + 2];
+        if (c == UINT32_MAX) first = i + 3;
+        if (a == UINT32_MAX || b == UINT32_MAX || c == UINT32_MAX) continue;
+        // every other triangle of a strip winds the other way
+        if (!list && !fan && ((i - first) & 1)) std::swap(a, b);
+        out.insert(out.end(), {a, b, c});
+    }
+    return out;
+}
+
+// the draw's corners, kept while the title draws the same indices
+[[maybe_unused]] std::shared_ptr<const Indices> KeepCorners(const gpu::DrawArgs& d) {
+    const uint32_t draw[] = {d.prim, d.count, d.start, uint32_t(d.base_vertex), d.index32};
+    uint64_t key = gpu::Hash64(draw, sizeof(draw));
+    if (d.indices) key = gpu::Hash64(d.indices, size_t(d.count) * (d.index32 ? 4 : 2), key);
+    std::lock_guard lock(g_corners_lock);
+    KeptCorners& kept = g_corners[key];
+    if (!kept.corners) kept.corners = std::make_shared<const Indices>(CornersOf(d.prim, ReadIndices(d)));
+    kept.used = g_corners_frame;
+    return kept.corners;
+}
+
+// once a frame, unused corners go
+void DropCorners() {
+    constexpr uint64_t kKeptFrames = 300;  // far past the frames the render thread may be behind
+    std::lock_guard lock(g_corners_lock);
+    g_corners_frame++;
+    if (g_corners_frame % kKeptFrames) return;
+    std::erase_if(g_corners, [](const auto& e) { return g_corners_frame - e.second.used > kKeptFrames; });
+}
+
+// shared by every draw, never freed
+[[maybe_unused]] const Indices& PatchIndices(uint32_t segments, uint32_t count) {
+    static std::mutex lock;
+    static std::deque<Indices> kept[kMaxSegments + 1];
+    std::lock_guard guard(lock);
+    std::deque<Indices>& lists = kept[segments];
+    size_t per_patch = size_t(segments) * segments * 3;
+    if (!lists.empty() && lists.back().size() >= count * per_patch) return lists.back();
+    uint32_t patches = lists.empty() ? count : std::max(count, uint32_t(lists.back().size() / per_patch) * 2);
+    patches = std::min(patches, kMaxPatches);
+    Indices& out = lists.emplace_back();
+    out.reserve(patches * per_patch);
+    for (uint32_t p = 0; p < patches; p++) {
+        auto place = [p](uint32_t second, uint32_t third) {
+            return p << gpu::kPatchShift | third << gpu::kPatchStepBits | second;
+        };
+        for (uint32_t t = 0; t < segments; t++) {
+            for (uint32_t s = 0; s + t < segments; s++) {
+                out.insert(out.end(), {place(s, t), place(s + 1, t), place(s, t + 1)});
+                if (s + t + 1 == segments) continue;
+                out.insert(out.end(), {place(s + 1, t), place(s + 1, t + 1), place(s, t + 1)});
+            }
+        }
+    }
+    return out;
+}
+
+// 0: a mode not drawn; levels round to the nearest cut
+[[maybe_unused]] uint32_t SegmentsOf(uint32_t dev) {
+    constexpr uint32_t kHosCntl = 0x2285 - 0x2280;  // bits 0 to 1: discrete, continuous, adaptive
+    constexpr uint32_t kMaxLevel = 0x2286 - 0x2280;
+    constexpr uint32_t kAdaptive = 2;
+    uint32_t registers = dev + XDK_Device_Reg2280;
+    if ((R32(registers + kHosCntl * 4) & 3) >= kAdaptive) return 0;
+    float level = std::clamp(GF(registers + kMaxLevel * 4), 0.0f, float(kMaxSegments - 1));
+    return uint32_t(level + 0.5f) + 1;
+}
+
 // shader literal constants, written over the device's
 void LoadLiterals(uint32_t dev, uint32_t shader, uint32_t block_at, uint32_t base_at) {
     constexpr uint32_t kListAt = 0x14;
-    constexpr uint32_t kListBytes = 0x10;
-    constexpr uint32_t kEntries = 0x14;
     constexpr uint32_t kEntryBytes = 8;
     constexpr uint32_t kConstDwords = 512 * 4;
     if (!shader) return;
@@ -567,9 +762,10 @@ void LoadLiterals(uint32_t dev, uint32_t shader, uint32_t block_at, uint32_t bas
     uint32_t offset = R32(block + kListAt);
     if (!offset) return;
     uint32_t list = block + offset;
-    uint32_t end = list + kEntries + R32(list + kListBytes);
+    uint32_t entries = list + XDK_LiteralList_Entries;
+    uint32_t end = entries + R32(list + XDK_LiteralList_Bytes);
     uint32_t base = R32(shader + base_at);
-    for (uint32_t e = list + kEntries; e + kEntryBytes <= end; e += kEntryBytes) {
+    for (uint32_t e = entries; e + kEntryBytes <= end; e += kEntryBytes) {
         uint32_t first = R16(e);
         uint32_t dwords = R16(e + 2);
         if (!dwords || first * 4 + dwords > kConstDwords) break;
@@ -586,6 +782,8 @@ struct GpuLoad {
     uint32_t first = 0;
     uint32_t count = 0;
     uint32_t address = 0;
+    uint32_t predicate = 0;  // the runs it is for, 0 for all
+    std::shared_ptr<const uint32_t> room;  // the host's memory at address, freed with the last copy of the load
 };
 // loads never wait on g_lock
 std::unordered_map<uint32_t, std::vector<GpuLoad>> g_loads;
@@ -622,12 +820,13 @@ void AddCleanRuns(const GpuLoad& l, const uint64_t dirty[2], std::vector<GpuLoad
             uint32_t from = std::max(r, stage_first + g * kGroup);
             uint32_t to = std::min(stage_end, stage_first + (g + run) * kGroup);
             uint32_t address = l.address + (from - l.first) * kRegBytes;
-            bool joins = !out.empty() && out.back().first + out.back().count == from &&
+            bool joins = !out.empty() && out.back().predicate == l.predicate &&
+                         out.back().first + out.back().count == from &&
                          out.back().address + out.back().count * kRegBytes == address;
             if (joins) {
                 out.back().count += to - from;
             } else {
-                out.push_back({from, to - from, address});
+                out.push_back({from, to - from, address, l.predicate, l.room});
             }
             g += run;
         }
@@ -644,9 +843,86 @@ void CleanLoads(uint32_t dev, const std::vector<GpuLoad>* loads, std::vector<Gpu
 
 void LoadsFor(uint32_t dev, std::vector<GpuLoad>& out) { CleanLoads(dev, DeviceLoads(dev), out); }
 
-void ApplyLoads(const std::vector<GpuLoad>& loads, uint8_t* consts) {
-    for (const GpuLoad& l : loads) std::memcpy(consts + l.first * kRegBytes, HostPtr(l.address), l.count * kRegBytes);
+bool Selected(uint32_t predicate, uint32_t select) { return !predicate || (predicate & select); }
+
+void ApplyLoads(const std::vector<GpuLoad>& loads, uint32_t select, uint8_t* consts) {
+    for (const GpuLoad& l : loads) {
+        if (!Selected(l.predicate, select)) continue;
+        std::memcpy(consts + l.first * kRegBytes, HostPtr(l.address), l.count * kRegBytes);
+    }
 }
+
+// by device, for what it records next
+std::unordered_map<uint32_t, uint32_t> g_predicates;  // under g_loads_lock
+std::atomic<bool> g_predicates_used = false;
+
+uint32_t PredicateOf(uint32_t dev) {
+    if (!g_predicates_used.load(std::memory_order_acquire)) return 0;
+    std::shared_lock lock(g_loads_lock);
+    auto it = g_predicates.find(dev);
+    return it == g_predicates.end() ? 0 : it->second;
+}
+
+// drops the older loads it covers
+[[maybe_unused]] void AddLoad(uint32_t dev, GpuLoad load) {
+    load.predicate = PredicateOf(dev);
+    std::vector<GpuLoad>* loads = nullptr;
+    {
+        std::lock_guard lock(g_loads_lock);
+        loads = &g_loads[dev];
+    }
+    std::erase_if(*loads, [&](const GpuLoad& l) {
+        bool covered = l.first >= load.first && l.first + l.count <= load.first + load.count;
+        return covered && (!load.predicate || (l.predicate && !(l.predicate & ~load.predicate)));
+    });
+    loads->push_back(std::move(load));
+}
+
+// State a title sent itself (xdk/d3d9.h)
+struct SentState {
+    std::vector<StatePart> parts;
+    std::vector<uint8_t> bytes;  // at the device's offsets
+    std::vector<bool> sent;      // a part starts at this dword
+};
+std::unordered_map<uint32_t, SentState> g_sent;  // by device, locked as g_loads
+std::atomic<bool> g_sent_used = false;
+
+SentState* SentTo(uint32_t dev) {
+    if (!g_sent_used.load(std::memory_order_acquire)) return nullptr;
+    std::shared_lock lock(g_loads_lock);
+    auto it = g_sent.find(dev);
+    return it == g_sent.end() ? nullptr : &it->second;
+}
+
+// swapped into the device's copy during a draw
+class SentInPlace {
+public:
+    explicit SentInPlace(uint32_t dev) : dev_(dev), state_(SentTo(dev)) {
+        if (!state_) return;
+        std::erase_if(state_->parts, [&](const StatePart& p) {
+            bool changed = R64(dev_ + p.dirty_at) & p.dirty;
+            if (changed) state_->sent[p.at / 4] = false;
+            return changed;
+        });
+        Swap();
+    }
+    ~SentInPlace() {
+        if (state_) Swap();
+    }
+    SentInPlace(const SentInPlace&) = delete;
+    SentInPlace& operator=(const SentInPlace&) = delete;
+
+private:
+    void Swap() {
+        for (const StatePart& p : state_->parts) {
+            uint8_t* device = static_cast<uint8_t*>(HostPtr(dev_ + p.at));
+            std::swap_ranges(device, device + p.bytes, state_->bytes.data() + p.at);
+        }
+    }
+
+    uint32_t dev_;
+    SentState* state_;
+};
 
 bool ReadShaders(uint32_t dev, gpu::State& s, ShaderEntry*& vs) {
     vs = FindShader(R32(dev + kDevVertexShader), true);
@@ -701,7 +977,7 @@ constexpr size_t kBoolBytes = 8 * 4;
 constexpr size_t kLoopBytes = 32 * 4;
 constexpr size_t kFetchBytes = 32 * 6 * 4;
 
-enum class RecordedOp { Draw, Clear, Resolve };
+enum class RecordedOp { Draw, Clear, Resolve, Hook };
 
 struct Recorded {
     Recorded() {}
@@ -718,9 +994,13 @@ struct Recorded {
     gpu::Rect rect{};
     bool has_rect = false;
     gpu::ResolveArgs resolve;
+    uint32_t id = 0;            // Post's
+    std::vector<float> values;  // and its values
     std::vector<uint8_t> vertices;
     std::vector<uint8_t> indices;
     std::vector<GpuLoad> loads;
+    uint32_t predicate = 0;         // the runs it is for, 0 for all
+    std::shared_ptr<const Indices> corners;  // a tessellated draw's
 
     void Reset() {
         op = RecordedOp::Draw;
@@ -735,9 +1015,12 @@ struct Recorded {
         has_rect = false;
         resolve = {};
         streams.clear();
+        values.clear();
         vertices.clear();
         indices.clear();
         loads.clear();
+        predicate = 0;
+        corners.reset();
     }
 };
 
@@ -871,6 +1154,7 @@ bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t u
             read[3] = ps_info.constants[1];
         }
         Streams(dev, *vs, up_data, up_bytes, up_stride, r.streams);
+        if (vs_info.control_points) r.streams.back() = a.corners;
         return true;
     };
     bool known = false;
@@ -887,10 +1171,12 @@ bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t u
     }
     if (!ok) return false;
     const std::vector<GpuLoad>* loads = DeviceLoads(dev);
+    SentInPlace sent(dev);
     ReadRecordedDevice(dev, r.state);
     CopyBanks(r.state, read, r);
     std::copy(std::begin(read), std::end(read), t_read);
     CleanLoads(dev, loads, r.loads);
+    r.predicate = PredicateOf(dev);
     r.draw = a;
     r.draw.fenced = kFencesFollowDraws && !up_stride;
     return true;
@@ -910,9 +1196,38 @@ void KeepUserData(Recorded& r, uint32_t data, uint32_t bytes) {
     r.draw.indices = r.indices.data();
 }
 
-// buffers stay the title's until the command buffer ran
+// F3: a draw whose shader was never seen
+void NoteLeftOut(uint32_t dev, const gpu::DrawArgs& a) {
+    if (!gpu::g_calls) return;
+    gpu::g_calls.Add("draw prim %u count %u left out, vertex shader object %08X unknown", a.prim, a.count,
+                     R32(dev + kDevVertexShader));
+}
+
+std::string Describe(const Recorded& r) {
+    auto hash = [](const gpu::Shader* s) { return static_cast<unsigned long long>(s ? s->hash : 0); };
+    char text[128];
+    if (r.op == RecordedOp::Draw) {
+        std::snprintf(text, sizeof(text), "draw prim %u count %u vs %016llx ps %016llx", r.draw.prim, r.draw.count,
+                      hash(r.state.vs), hash(r.state.ps));
+    } else if (r.op == RecordedOp::Clear) {
+        std::snprintf(text, sizeof(text), "clear flags %X colour %g %g %g %g z %g", r.flags, r.color[0], r.color[1],
+                      r.color[2], r.color[3], r.z);
+    } else if (r.op == RecordedOp::Hook) {
+        std::snprintf(text, sizeof(text), "hook command %u", r.id);
+    } else {
+        std::snprintf(text, sizeof(text), "resolve %u to %08X format %u clear %X", r.resolve.source, r.resolve.dst_base,
+                      r.resolve.dst_format, r.resolve.clear);
+    }
+    return text;
+}
+
+void NoteRecorded(uint32_t buffer, const Recorded& r) {
+    if (gpu::g_calls) gpu::g_calls.Add("record into %08X: %s", buffer, Describe(r).c_str());
+}
+
+// A Recorded is 14 KB, so it is built in its list
 void RecordDraw(uint32_t dev, uint32_t buffer, const gpu::DrawArgs& a, uint32_t up_data, uint32_t up_bytes,
-                uint32_t up_stride) {
+                uint32_t up_stride, std::shared_ptr<const Indices> corners) {
     if (g_pending_count.load(std::memory_order_acquire)) {
         std::lock_guard lock(g_lock);
         FlushVertices(dev);
@@ -922,15 +1237,21 @@ void RecordDraw(uint32_t dev, uint32_t buffer, const gpu::DrawArgs& a, uint32_t 
     PrefetchAhead(*list);
     if (!Snapshot(dev, a, up_data, up_bytes, up_stride, r)) {
         list->DropLast();
+        NoteLeftOut(dev, a);
         return;
     }
     if (up_stride) KeepUserData(r, up_data, up_bytes);
+    RectsToQuads(r.draw, r.streams, r.vertices);
+    r.corners = std::move(corners);
+    NoteRecorded(buffer, r);
 }
 
+// read under g_lock
 struct RunTiling {
     uint32_t width = 0;
     uint32_t height = 0;
     gpu::Rect predicated{};
+    uint32_t select = ~0u;
 };
 
 RunTiling TilingNow() {
@@ -949,7 +1270,7 @@ void ReadyState(Recorded& r, const RunTiling& tiling, uint64_t fences) {
 }
 
 void Ready(Recorded& r, const RunTiling& tiling, uint64_t fences) {
-    ApplyLoads(r.loads, r.bank_bytes.data());
+    ApplyLoads(r.loads, tiling.select, r.bank_bytes.data());
     ReadyState(r, tiling, fences);
 }
 
@@ -959,6 +1280,8 @@ void RunRecorded(gpu::Backend* backend, Recorded& r, const RunTiling& tiling, ui
         backend->Draw(r.state, r.draw);
     } else if (r.op == RecordedOp::Clear) {
         backend->Clear(r.state, r.flags, r.color, r.z, r.stencil, r.has_rect ? &r.rect : nullptr);
+    } else if (r.op == RecordedOp::Hook) {
+        backend->HookCommand(r.state, r.id, r.values.data(), uint32_t(r.values.size()));
     } else {
         backend->Resolve(r.state, r.resolve);
     }
@@ -1012,6 +1335,7 @@ void FlushVertices(uint32_t dev) {
     for (gpu::StreamFetch& sf : p.draw.streams) {
         if (sf.data) sf.data = p.draw.vertices.data();
     }
+    RectsToQuads(p.draw.draw, p.draw.streams, p.draw.vertices);
     if (p.buffer) {
         g_buffers[p.buffer].Now().Add() = std::move(p.draw);
     } else {
@@ -1019,12 +1343,17 @@ void FlushVertices(uint32_t dev) {
     }
 }
 
+// before a call that names no device
+void FlushAllVertices() {
+    while (!g_pending.empty()) FlushVertices(g_pending.begin()->first);
+}
+
 bool VerticesEnded(uint32_t dev) {
     auto it = g_pending.find(dev);
     return it != g_pending.end() && R32(dev + kDevRingWrite) != it->second.ring_at;
 }
 
-void Replay(uint32_t dev, uint32_t buffer) {
+void Replay(uint32_t dev, uint32_t buffer, uint32_t select) {
     std::lock_guard lock(g_lock);
     FlushVertices(dev);
     std::vector<uint32_t> recording;
@@ -1033,15 +1362,30 @@ void Replay(uint32_t dev, uint32_t buffer) {
     }
     for (uint32_t d : recording) FlushVertices(d);
     auto it = g_buffers.find(buffer);
-    if (it == g_buffers.end() || it->second.Now().size() == 0) return;
+    if (it == g_buffers.end() || it->second.Now().size() == 0) {
+        if (gpu::g_calls) gpu::g_calls.Add("run command buffer %08X, nothing recorded into it", buffer);
+        return;
+    }
     std::shared_ptr<Commands> list = it->second.lists[it->second.at];
     size_t size = list->size();
+    if (gpu::g_calls) {
+        gpu::g_calls.Add("run command buffer %08X, %zu calls", buffer, size);
+        for (size_t i = 0; i < size; i++) {
+            if (Selected((*list)[i].predicate, select)) gpu::g_calls.AddPart(Describe((*list)[i]));
+        }
+    }
     RunTiling tiling = TilingNow();
-    Backend()->Run([list, size, tiling](gpu::Backend& renderer, uint64_t fences) {
+    tiling.select = select;
+    Backend()->Run([list, size, tiling, select](gpu::Backend& renderer, uint64_t fences) {
         // one batch per run of draws
         for (size_t i = 0; i < size;) {
             size_t end = i;
-            while (end < size && (*list)[end].op == RecordedOp::Draw) end++;
+            auto selected = [&](const Recorded& r) { return Selected(r.predicate, select); };
+            if (!selected((*list)[i])) {
+                i++;
+                continue;
+            }
+            while (end < size && (*list)[end].op == RecordedOp::Draw && selected((*list)[end])) end++;
             if (end == i) {
                 RunRecorded(&renderer, (*list)[i++], tiling, fences);
                 continue;
@@ -1058,7 +1402,7 @@ void Replay(uint32_t dev, uint32_t buffer) {
             };
             auto finish = [&, first = i](size_t k) {
                 Recorded& r = (*list)[first + k];
-                ApplyLoads(r.loads, r.bank_bytes.data());
+                ApplyLoads(r.loads, select, r.bank_bytes.data());
             };
             renderer.DrawBatch(end - i, get, finish);
             i = end;
@@ -1119,9 +1463,10 @@ void DrawTiles(gpu::Backend* backend, gpu::State& s, const gpu::DrawArgs& a) {
     s.predicated = selected;
 }
 
-void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_bytes = 0, uint32_t up_stride = 0) {
+void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_bytes = 0, uint32_t up_stride = 0,
+          std::shared_ptr<const Indices> corners = nullptr) {
     if (uint32_t buffer = RecordingTo(dev)) {
-        RecordDraw(dev, buffer, a, up_data, up_bytes, up_stride);
+        RecordDraw(dev, buffer, a, up_data, up_bytes, up_stride, std::move(corners));
         return;
     }
     std::lock_guard lock(g_lock);
@@ -1131,18 +1476,49 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
     static uint32_t raw[gpu::kRegCount];
     static std::vector<GpuLoad> loads;
     static std::vector<gpu::StreamFetch> streams;
+    static std::vector<uint8_t> quads;  // a rect list's, under g_lock
     {
         std::lock_guard shader_lock(g_shader_lock);
         ShaderEntry* vs = nullptr;
-        if (!ReadShaders(dev, s, vs)) return;
+        if (!ReadShaders(dev, s, vs)) return NoteLeftOut(dev, a);
         Streams(dev, *vs, up_data, up_bytes, up_stride, streams);
+        if (backend->Info(vs->shader).control_points) streams.back() = a.corners;
     }
+    SentInPlace sent(dev);
     ReadDevice(dev, s, raw, true);
     LoadsFor(dev, loads);
-    ApplyLoads(loads, static_cast<uint8_t*>(HostPtr(dev + kDevConsts)));
-    a.streams = streams.data();
+    ApplyLoads(loads, ~0u, static_cast<uint8_t*>(HostPtr(dev + kDevConsts)));
     a.fenced = kFencesFollowDraws && !up_stride;
+    RectsToQuads(a, streams, quads);
+    a.streams = streams.data();
     DrawTiles(backend, s, a);
+}
+
+// drawn uncut when its shader takes no corners
+[[maybe_unused]] void DrawTessellated(uint32_t dev, gpu::DrawArgs d) {
+    uint32_t segments = SegmentsOf(dev);
+    bool triangles = d.prim >= gpu::kPrimTriangleList && d.prim <= gpu::kPrimTriangleStrip;
+    if (!segments || !triangles) {
+        static std::atomic<bool> logged = false;
+        if (!logged.exchange(true)) LOGR("d3d: tessellated primitive %u, %u cuts, left out", d.prim, segments);
+        if (gpu::g_calls) gpu::g_calls.Add("tessellated draw prim %u count %u left out", d.prim, d.count);
+        return;
+    }
+    std::shared_ptr<const Indices> corners = KeepCorners(d);
+    uint32_t patches = std::min(uint32_t(corners->size() / 3), kMaxPatches);
+    if (!patches) return;
+    constexpr uint32_t kPatchBytes = 3 * 4;
+    d.corners.data = reinterpret_cast<const uint8_t*>(corners->data());
+    d.corners.size = patches * kPatchBytes;
+    d.corners.fetch = {0, kPatchBytes, 0, segments};
+    d.prim = gpu::kPrimTriangleList;
+    d.count = patches * segments * segments * 3;
+    d.start = 0;
+    d.indices = reinterpret_cast<const uint8_t*>(PatchIndices(segments, patches).data());
+    d.index32 = true;
+    d.index_endian = 0;
+    d.base_vertex = 0;
+    Draw(dev, d, 0, 0, 0, std::move(corners));
 }
 
 void UseCpuFences(uint32_t dev) { W8(dev + kDevGpuFlags, R8(dev + kDevGpuFlags) | kGpuFlagCpuFences); }
@@ -1179,6 +1555,7 @@ void PassFence(uint32_t writeback, uint32_t fence) {
     if (uint32_t buffer = RecordingTo(dev)) {
         Recorded& r = g_buffers[buffer].Now().Add();
         r.op = RecordedOp::Clear;
+        r.predicate = PredicateOf(dev);
         r.state = s;
         r.flags = flags;
         std::memcpy(r.color, rgba, sizeof(rgba));
@@ -1186,6 +1563,7 @@ void PassFence(uint32_t writeback, uint32_t fence) {
         r.stencil = stencil;
         r.has_rect = rect != nullptr;
         if (rect) r.rect = *rect;
+        NoteRecorded(buffer, r);
         return;
     }
     Backend()->Clear(s, flags, rgba, z, stencil, rect);
@@ -1197,6 +1575,7 @@ struct ResolveCall {
     const gpu::Rect* rect = nullptr;
     int32_t dst_x = 0;
     int32_t dst_y = 0;
+    uint32_t level = 0;
     uint32_t face = 0;
     uint32_t color = 0;
     float z = 1;
@@ -1218,10 +1597,24 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     r.dst_format = d1 & 0x3F;
     r.swap = (R32(f + 12) >> 1 & 7) != 0;
     r.exp_bias = int32_t(c.flags) >> 26;
+    // dword 3 bit 0 integer texels, dword 0 bits 2 to 3 sign
+    uint32_t d3 = R32(f + 12);
+    bool is_signed = (R32(f) >> 2 & 3) == 1;
+    r.dst_number = (d3 & 1 ? 2 : 0) + is_signed;
+    // float formats, the _EXPAND ones (27 to 29) among them
+    constexpr uint64_t kFloatFormats = 0x7ull << 27 | 0x7ull << 30 | 0x7ull << 36 | 1ull << 57 | 1ull << 63;
+    if (kFloatFormats >> r.dst_format & 1) r.dst_number = 7;
+    r.dst_exp_adjust = int32_t(d3 << 13) >> 26;
     uint32_t width = (d2 & 0x1FFF) + 1;
     r.dst_height = (d2 >> 13 & 0x1FFF) + 1;
     r.dst_pitch = width;
-    r.rect = c.rect ? *c.rect : gpu::Rect{0, 0, int32_t(width), int32_t(r.dst_height)};
+    // fetch dword 4 bits 6 to 9: the last mip level
+    r.dst_level = c.level;
+    uint32_t most = uint32_t(std::bit_width(std::max(width, r.dst_height)));
+    r.dst_levels = std::max(std::min((R32(f + 16) >> 6 & 0xF) + 1, most), c.level + 1);
+    int32_t level_w = int32_t(std::max(width >> c.level, 1u));
+    int32_t level_h = int32_t(std::max(r.dst_height >> c.level, 1u));
+    r.rect = c.rect ? *c.rect : gpu::Rect{0, 0, level_w, level_h};
     r.dst_x = c.dst_x;
     r.dst_y = c.dst_y;
     constexpr uint32_t kDimensionCube = 3;
@@ -1239,8 +1632,10 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     if (uint32_t buffer = RecordingTo(dev)) {
         Recorded& rec = g_buffers[buffer].Now().Add();
         rec.op = RecordedOp::Resolve;
+        rec.predicate = PredicateOf(dev);
         rec.state = s;
         rec.resolve = r;
+        NoteRecorded(buffer, rec);
         return;
     }
     int tile = c.rect ? TileOf(*c.rect) : -1;
@@ -1266,12 +1661,58 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     return vp;
 }
 
-[[maybe_unused]] void SurfaceFetch(uint32_t surface, uint32_t out[6]) {
-    for (uint32_t i = 0; i < 6; i++) out[i] = R32(surface + XDK_Texture_FetchConstant + i * 4);
+// a texture's fetch constant with a GPU address
+[[maybe_unused]] void TextureFetchOf(uint32_t texture, uint32_t out[6]) {
+    for (uint32_t i = 0; i < 6; i++) out[i] = R32(texture + XDK_Texture_FetchConstant + i * 4);
     out[1] = mem::PhysicalFromVirtual(out[1] & 0xFFFFF000) | (out[1] & 0xFFF);
 }
 
+// no layout key: the surface holds its own constant
+[[maybe_unused]] void SurfaceFetch(uint32_t surface, uint32_t out[6]) {
+    if (XDK_Surface_Texture == xdk::kUnknown) return TextureFetchOf(surface, out);
+    TextureFetchOf(R32(surface + XDK_Surface_Texture), out);
+    uint32_t level = R32(surface + XDK_Surface_Texture + 4) >> 28;
+    out[4] = (out[4] & ~0x3Cu) | level << 2;  // mip_min, bits 2 to 5
+}
+
 }  // namespace
+
+void SendState(uint32_t dev, const StatePart& part, const void* data) {
+    SentState* state = nullptr;
+    {
+        std::lock_guard lock(g_loads_lock);
+        state = &g_sent[dev];
+    }
+    g_sent_used.store(true, std::memory_order_release);
+    size_t end = part.at + part.bytes;
+    if (state->bytes.size() < end) {
+        state->bytes.resize(end);
+        state->sent.resize(end / 4);
+    }
+    std::memcpy(state->bytes.data() + part.at, data, part.bytes);
+    if (!state->sent[part.at / 4]) state->parts.push_back(part);
+    state->sent[part.at / 4] = true;
+    W64(dev + part.dirty_at, R64(dev + part.dirty_at) & ~part.dirty);
+}
+
+void Post(uint32_t dev, uint32_t id, const float* p, uint32_t n) {
+    std::lock_guard lock(g_lock);
+    if (!g_backend) return;
+    FlushVertices(dev);
+    gpu::State s;
+    ReadRegisters(dev, s);
+    if (uint32_t buffer = RecordingTo(dev)) {
+        Recorded& r = g_buffers[buffer].Now().Add();
+        r.op = RecordedOp::Hook;
+        r.predicate = PredicateOf(dev);
+        r.state = s;
+        r.id = id;
+        r.values.assign(p, p + n);
+        NoteRecorded(buffer, r);
+        return;
+    }
+    g_backend->HookCommand(s, id, p, n);
+}
 
 HLE_AFTER(D3DDevice_CreateVertexShader) { CreateShader(a[0], uint32_t(ctx.r[3]), true); }
 HLE_AFTER(D3DDevice_CreatePixelShader) { CreateShader(a[0], uint32_t(ctx.r[3]), false); }
@@ -1285,11 +1726,11 @@ HLE_FUNC(D3DDevice_DrawVertices) {
     return 0;
 }
 
-HLE_FUNC(D3DDevice_DrawIndexedVertices) {
+// false without an index buffer
+static bool IndexedArgs(const Args& a, gpu::DrawArgs& d) {
     uint32_t ib = R32(a[0] + kDevIndices);
-    if (!ib) return 0;
+    if (!ib) return false;
     uint32_t format = R32(ib + XDK_IndexBuffer_Format);
-    gpu::DrawArgs d;
     d.prim = a[1];
     d.base_vertex = int32_t(a[2]);
     d.count = a[4];
@@ -1301,7 +1742,12 @@ HLE_FUNC(D3DDevice_DrawIndexedVertices) {
     }
     uint32_t first = R32(ib + XDK_IndexBuffer_Address) + a[3] * (d.index32 ? 4 : 2);
     d.indices = static_cast<const uint8_t*>(HostPtr(first));
-    Draw(a[0], d);
+    return true;
+}
+
+HLE_FUNC(D3DDevice_DrawIndexedVertices) {
+    gpu::DrawArgs d;
+    if (IndexedArgs(a, d)) Draw(a[0], d);
     return 0;
 }
 
@@ -1312,6 +1758,27 @@ HLE_FUNC(D3DDevice_DrawVerticesUP) {
     Draw(a[0], d, a[3], a[2] * a[4], a[4]);
     return 0;
 }
+
+#ifdef SUB_D3DDevice_DrawTessellatedVertices
+// as DrawVertices
+HLE_FUNC(D3DDevice_DrawTessellatedVertices) {
+    gpu::DrawArgs d;
+    d.prim = a[1];
+    d.start = a[2];
+    d.count = a[3];
+    DrawTessellated(a[0], d);
+    return 0;
+}
+#endif
+
+#ifdef SUB_D3DDevice_DrawIndexedTessellatedVertices
+// as DrawIndexedVertices
+HLE_FUNC(D3DDevice_DrawIndexedTessellatedVertices) {
+    gpu::DrawArgs d;
+    if (IndexedArgs(a, d)) DrawTessellated(a[0], d);
+    return 0;
+}
+#endif
 
 #ifdef SUB_D3DDevice_DrawIndexedVerticesUP
 HLE_FUNC(D3DDevice_DrawIndexedVerticesUP) {
@@ -1350,6 +1817,7 @@ HLE_FUNC(D3DDevice_Resolve) {
         c.dst_x = int32_t(R32(a[4]));
         c.dst_y = int32_t(R32(a[4] + 4));
     }
+    c.level = a[5];
     c.face = a[6];
     c.color = a[7];
     c.z = float(a.Float(0));
@@ -1358,8 +1826,16 @@ HLE_FUNC(D3DDevice_Resolve) {
     return 0;
 }
 
-#ifdef SUB_D3DTexture_LockRect
-#ifdef SUB_D3DTexture_UnlockRect
+// LTCG titles call the bodies, LockRectFace and UnlockLevels
+#if defined(SUB_D3DTexture_LockRect) || defined(SUB_D3DTexture_LockRectFace)
+#define HLE_TEXTURE_LOCKS 1
+#endif
+#if defined(SUB_D3DTexture_UnlockRect) || defined(SUB_D3DTexture_UnlockLevels)
+#define HLE_TEXTURE_UNLOCKS 1
+#endif
+
+#ifdef HLE_TEXTURE_LOCKS
+#ifdef HLE_TEXTURE_UNLOCKS
 std::unordered_map<uint32_t, uint64_t> g_locked;
 
 uint64_t LevelHash(uint32_t texture) {
@@ -1372,32 +1848,58 @@ uint64_t LevelHash(uint32_t texture) {
 }
 #endif
 
-// CPU reads level 0 from now on
-HLE_AFTER(D3DTexture_LockRect) {
-    if (!a[0] || a[1]) return;
+// the CPU reads level 0 from now on, so its resolves reach guest memory
+void LockLevel0(uint32_t texture) {
     gpu::CopyArgs c;
-    SurfaceFetch(a[0], c.src);
+    TextureFetchOf(texture, c.src);
     std::lock_guard lock(g_lock);
+    Backend()->ReadExports(xenos::DecodeTextureFetch(c.src).base);
     Backend()->Copy(c);
-#ifdef SUB_D3DTexture_UnlockRect
-    g_locked[a[0]] = LevelHash(a[0]);
+#ifdef HLE_TEXTURE_UNLOCKS
+    g_locked[texture] = LevelHash(texture);
 #endif
 }
 #endif
 
-#if defined(SUB_D3DTexture_LockRect) && defined(SUB_D3DTexture_UnlockRect)
-// CPU wrote it: guest memory wins over the resolve
-HLE_AFTER(D3DTexture_UnlockRect) {
+#ifdef SUB_D3DTexture_LockRect
+// (texture, level, locked rect, rect, flags)
+HLE_AFTER(D3DTexture_LockRect) {
+    if (a[0] && !a[1]) LockLevel0(a[0]);
+}
+#endif
+
+#ifdef SUB_D3DTexture_LockRectFace
+// (texture, face, level, locked rect, rect, flags)
+HLE_AFTER(D3DTexture_LockRectFace) {
+    if (a[0] && !a[1] && !a[2]) LockLevel0(a[0]);
+}
+#endif
+
+#if defined(HLE_TEXTURE_LOCKS) && defined(HLE_TEXTURE_UNLOCKS)
+// the CPU wrote it, guest memory wins over its resolve
+void UnlockLevel0(uint32_t texture) {
     std::lock_guard lock(g_lock);
-    auto it = g_locked.find(a[0]);
-    if (a[1] || it == g_locked.end()) return;
-    bool wrote = LevelHash(a[0]) != it->second;
+    auto it = g_locked.find(texture);
+    if (it == g_locked.end()) return;
+    bool wrote = LevelHash(texture) != it->second;
     g_locked.erase(it);
     if (!wrote) return;
     gpu::CopyArgs c;
-    SurfaceFetch(a[0], c.dst);
+    TextureFetchOf(texture, c.dst);
     Backend()->Copy(c);
 }
+
+#ifdef SUB_D3DTexture_UnlockRect
+// (texture, level)
+HLE_AFTER(D3DTexture_UnlockRect) {
+    if (!a[1]) UnlockLevel0(a[0]);
+}
+#endif
+
+#ifdef SUB_D3DTexture_UnlockLevels
+// (texture, base, mips)
+HLE_AFTER(D3DTexture_UnlockLevels) { UnlockLevel0(a[0]); }
+#endif
 #endif
 
 #ifdef SUB_D3DXLoadSurfaceFromSurface
@@ -1549,6 +2051,65 @@ HLE_FUNC(D3DDevice_SetGammaRamp) {
 }
 #endif
 
+namespace {
+
+constexpr uint32_t kAcquire = 0xB1;
+constexpr uint32_t kRelease = 0xB4;
+
+uint32_t CallExport(PPCContext& ctx, uint8_t* base, uint32_t ordinal, uint32_t a0, uint32_t a1) {
+    kernel::ExportFn fn = kernel::FindExport(kernel::Library::Kernel, ordinal);
+    if (!fn) return 0;
+    ctx.r[3] = a0;
+    ctx.r[4] = a1;
+    ctx.r[5] = 0;
+    fn(ctx, base);
+    return uint32_t(ctx.r[3]);
+}
+
+// {front given, swaps, vblanks, last shown, percent, show at}
+void SwapCallback(PPCContext& ctx, uint32_t dev, bool front) {
+    constexpr uint32_t kRefreshTicks = 50000000 / 60;  // time base ticks between vertical blanks
+    XDK_VALUE kVblankCallback = XDK_Device_VblankCallback;
+    XDK_VALUE kFlips = XDK_Device_Swaps;
+    XDK_VALUE kCount = XDK_Device_VblankCount;
+    const uint32_t kCallback = kVblankCallback - 4;
+    const uint32_t kSwaps = kFlips - 4;
+    const uint32_t kTime = kCount + 4;
+    const uint32_t kShown = kCount + 8;
+    uint32_t swaps = R32(dev + kSwaps) + 1;
+    W32(dev + kSwaps, swaps);
+    uint32_t fn = R32(dev + kCallback);
+    if (!fn) return;
+    static uint32_t data = mem::AllocSystem(24);
+    uint32_t lock = dev + XDK_Device_VblankLock;
+    uint32_t irql = CallExport(ctx, kernel::g_base, kAcquire, lock, 0);
+    uint32_t count = R32(dev + kCount);
+    uint64_t passed = uint32_t(ppc_timebase()) - R32(dev + kTime);
+    W32(data, front);
+    W32(data + 4, swaps);
+    W32(data + 8, count);
+    W32(data + 12, R32(dev + kShown));
+    W32(data + 16, uint32_t(std::min<uint64_t>(passed * 100 / kRefreshTicks + 1, 100)));
+    W32(data + 20, count);
+    CallGuest(ctx, fn, {data});
+    W32(dev + kShown, R32(data + 20));
+    CallExport(ctx, kernel::g_base, kRelease, lock, irql);
+}
+
+// the present interval's rate at 60 Hz
+uint32_t TitleRate(uint32_t dev) {
+    constexpr uint32_t kTwo = 2;    // D3DPRESENT_INTERVAL_TWO
+    constexpr uint32_t kThree = 4;  // D3DPRESENT_INTERVAL_THREE
+    if (XDK_Device_PresentInterval == xdk::kUnknown) return 60;
+    switch (R32(dev + XDK_Device_PresentInterval)) {
+        case kTwo: return 30;
+        case kThree: return 20;
+        default: return 60;
+    }
+}
+
+}  // namespace
+
 HLE_FUNC(D3DDevice_Swap) {
     static thread_local bool raised = (kernel::RaiseFrameThread(), true);
     (void)raised;
@@ -1556,6 +2117,7 @@ HLE_FUNC(D3DDevice_Swap) {
     app::NoteSwap();
     app::SplashFirstFrame();
     app::HandoverSwap();
+    DropCorners();
     {
         std::lock_guard lock(g_lock);
         if (VerticesEnded(a[0])) FlushVertices(a[0]);
@@ -1567,6 +2129,8 @@ HLE_FUNC(D3DDevice_Swap) {
             Backend()->Present(front);
         }
     }
+    if (XDK_Device_FlipQueue != xdk::kUnknown) SwapCallback(ctx, a[0], a[1] != 0);
+    app::SetTitleRate(TitleRate(a[0]));
     return 0;
 }
 
@@ -1606,6 +2170,8 @@ PPC_FUNC(GUEST(D3DDevice_BeginCommandBuffer)) {
         FlushVertices(dev);
         std::lock_guard loads_lock(g_loads_lock);
         g_loads[dev].clear();
+        g_sent.erase(dev);
+        g_predicates.erase(dev);
     }
     GUEST_ORIG(D3DDevice_BeginCommandBuffer)(ctx, base);
     std::lock_guard lock(g_lock);
@@ -1614,25 +2180,51 @@ PPC_FUNC(GUEST(D3DDevice_BeginCommandBuffer)) {
 #endif
 
 #ifdef SUB_D3DDevice_RunCommandBuffer
+// (device, command buffer, predication bits)
 HLE_FUNC(D3DDevice_RunCommandBuffer) {
-    Replay(a[0], a[1]);
+    Replay(a[0], a[1], a[2]);
     return 0;
 }
 #endif
 
+#ifdef SUB_D3DDevice_SetCommandBufferPredication
+PPC_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetCommandBufferPredication));
+
+// (device, tile bits, title bits), both 0: every run
+PPC_FUNC(GUEST(D3DDevice_SetCommandBufferPredication)) {
+    uint32_t dev = uint32_t(ctx.r[3]);
+    uint32_t tiles = uint32_t(ctx.r[4]);
+    uint32_t bits = uint32_t(ctx.r[5]);
+    GUEST_ORIG(D3DDevice_SetCommandBufferPredication)(ctx, base);
+    std::lock_guard lock(g_loads_lock);
+    g_predicates[dev] = tiles ? 0 : bits;
+    g_predicates_used.store(true, std::memory_order_release);
+}
+#endif
+
 #ifdef SUB_D3DDevice_GpuLoadShaderConstantF4
+// (device, stage, register, data, float4 count), read as it runs
 HLE_FUNC(D3DDevice_GpuLoadShaderConstantF4) {
     uint32_t first = std::min(a[1] * kStageRegs + a[2], 2 * kStageRegs);
     uint32_t count = std::min(a[4], 2 * kStageRegs - first);
-    std::vector<GpuLoad>* list = nullptr;
-    {
-        std::lock_guard lock(g_loads_lock);
-        list = &g_loads[a[0]];
-    }
-    std::vector<GpuLoad>& loads = *list;
-    std::erase_if(loads, [&](const GpuLoad& l) { return l.first >= first && l.first + l.count <= first + count; });
-    loads.push_back({first, count, a[3]});
+    AddLoad(a[0], {first, count, a[3]});
     return 0;
+}
+#endif
+
+#ifdef SUB_D3DDevice_GpuBeginShaderConstantF4
+// (device, stage, register, float4 count): written later
+HLE_FUNC(D3DDevice_GpuBeginShaderConstantF4) {
+    uint32_t first = std::min(a[1] * kStageRegs + a[2], 2 * kStageRegs);
+    uint32_t count = std::min(a[3], 2 * kStageRegs - first);
+    uint32_t at = mem::AllocSystem(a[3] * kRegBytes);
+    if (!at) return 0;
+    auto free_room = [](const uint32_t* room) {
+        mem::FreeSystem(*room);
+        delete room;
+    };
+    AddLoad(a[0], {first, count, at, 0, {new uint32_t(at), free_room}});
+    return at;
 }
 #endif
 
@@ -1649,7 +2241,11 @@ HLE_FUNC(D3DDevice_BeginVertices) {
     gpu::DrawArgs d;
     d.prim = a[1];
     d.count = a[2];
-    if (!Snapshot(dev, d, room, bytes, a[3], p.draw)) return room;
+    if (gpu::g_calls) gpu::g_calls.Add("begin vertices prim %u count %u, drawn at the next call", d.prim, d.count);
+    if (!Snapshot(dev, d, room, bytes, a[3], p.draw)) {
+        NoteLeftOut(dev, d);
+        return room;
+    }
     p.buffer = RecordingTo(dev);
     p.ring_at = ring_at;
     p.data = room;
@@ -1684,7 +2280,11 @@ HLE_FUNC(D3DDevice_BeginIndexedVertices) {
     d.base_vertex = int32_t(a[2]);
     d.index32 = index32;
     d.index_endian = index32 ? 2 : 1;
-    if (!Snapshot(dev, d, room, bytes, stride, p.draw)) return 0;
+    if (gpu::g_calls) gpu::g_calls.Add("begin vertices prim %u count %u, drawn at the next call", d.prim, d.count);
+    if (!Snapshot(dev, d, room, bytes, stride, p.draw)) {
+        NoteLeftOut(dev, d);
+        return 0;
+    }
     p.buffer = RecordingTo(dev);
     p.ring_at = ring_at;
     p.data = room;
@@ -1698,14 +2298,14 @@ HLE_FUNC(D3DDevice_BeginIndexedVertices) {
 #endif
 
 #ifdef SUB_D3D_WaitForGpu
-// queued fences pass now, so the wait sees them
+// (wait state): each turn passes the oldest queued fence
 HLE_FUNC(D3D_WaitForGpu) {
     thread_local uint32_t passed = UINT32_MAX;
     uint32_t signals = g_signals.load(std::memory_order_acquire);
     if (signals == passed) return 1;
     std::lock_guard lock(g_lock);
-    if (g_backend) g_backend->PassSignals();
-    passed = signals;
+    bool more = g_backend && g_backend->PassNextSignal();
+    if (!more) passed = signals;
     return 1;
 }
 #endif
@@ -1749,20 +2349,8 @@ void CallVblank(PPCContext& ctx, uint32_t fn, uint32_t count, uint32_t swaps) {
     if (uint32_t fn = R32(dev + kCallback)) CallVblank(ctx, fn, R32(dev + kCount), R32(dev + kSwaps));
 }
 
-[[maybe_unused]] uint32_t CallExport(PPCContext& ctx, uint8_t* base, uint32_t ordinal, uint32_t a0, uint32_t a1) {
-    kernel::ExportFn fn = kernel::FindExport(kernel::Library::Kernel, ordinal);
-    if (!fn) return 0;
-    ctx.r[3] = a0;
-    ctx.r[4] = a1;
-    ctx.r[5] = 0;
-    fn(ctx, base);
-    return uint32_t(ctx.r[3]);
-}
-
 // flip queue (7978+)
 [[maybe_unused]] void QueueVblank(PPCContext& ctx, uint8_t* base, uint32_t dev) {
-    constexpr uint32_t kAcquire = 0xB1;
-    constexpr uint32_t kRelease = 0xB4;
     constexpr uint32_t kSetEvent = 0x9D;
     constexpr uint32_t kEntries = 16;
     XDK_VALUE kQueue = XDK_Device_FlipQueue;
@@ -1804,6 +2392,53 @@ PPC_FUNC(GUEST(D3D_InterruptHandler)) {
     } else {
         BlockVblank(ctx, dev);
     }
+}
+#endif
+
+#ifdef SUB_D3DDevice_InsertCallback
+namespace {
+
+struct GpuCallback {
+    uint32_t fn;
+    uint32_t context;
+};
+
+std::mutex g_callback_lock;
+std::condition_variable g_callback_ready;
+std::deque<GpuCallback> g_callbacks;
+std::once_flag g_callback_thread;
+
+// one at a time on their own thread, as an interrupt
+void RunCallbacks(PPCContext& ctx) {
+    for (;;) {
+        GpuCallback c;
+        {
+            std::unique_lock lock(g_callback_lock);
+            g_callback_ready.wait(lock, [] { return !g_callbacks.empty(); });
+            c = g_callbacks.front();
+            g_callbacks.pop_front();
+        }
+        CallGuest(ctx, c.fn, {c.context});
+    }
+}
+
+}  // namespace
+
+// (device, threads in bits 24 to 29, callback, context)
+HLE_FUNC(D3DDevice_InsertCallback) {
+    uint32_t dev = a[0];
+    GpuCallback c{a[2], a[3]};
+    std::call_once(g_callback_thread, [] { StartHostThread("gpu callbacks", RunCallbacks); });
+    std::lock_guard lock(g_lock);
+    FlushVertices(dev);
+    Backend()->Run([c](gpu::Backend&, uint64_t) {
+        {
+            std::lock_guard queue(g_callback_lock);
+            g_callbacks.push_back(c);
+        }
+        g_callback_ready.notify_one();
+    });
+    return 0;
 }
 #endif
 
@@ -1885,12 +2520,8 @@ PPC_FUNC(GUEST(D3DQuery_Issue)) {
         return;
     }
     std::lock_guard lock(g_lock);
-    // pending BeginVertices draws go first
-    std::vector<uint32_t> written;
-    for (auto& [dev, p] : g_pending) {
-        if (!p.buffer) written.push_back(dev);
-    }
-    for (uint32_t dev : written) FlushVertices(dev);
+    // before the query ends: vertices may still be open
+    FlushAllVertices();
     gpu::Backend* backend = Backend();
     if (flags & 2) {
         uint32_t slot = g_queries.try_emplace(query, uint32_t(g_queries.size())).first->second;

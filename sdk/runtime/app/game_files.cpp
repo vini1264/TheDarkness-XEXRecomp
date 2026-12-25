@@ -1,4 +1,4 @@
-// Finds the game in assets: files or an .iso with this exe's xex
+// The game in assets; its xex must match the recompiled one
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -64,17 +64,37 @@ void AddUpdate(const fs::path& assets, GameFiles& game) {
     }
 }
 
-std::vector<GameLanguage> g_languages;
+const Release* g_release = nullptr;  // FindGame's
+std::vector<uint32_t> g_languages;   // FindLanguages'
+
+// a release of this executable's xex with that SHA-1, null for none
+const Release* ReleaseWith(const std::string& sha) {
+    for (const Release& r : kGame.releases)
+        if (std::string_view(r.xex) == IMAGE_XEX && sha == r.sha1) return &r;
+    return nullptr;
+}
 
 }  // namespace
 
-const std::vector<GameLanguage>& Languages() { return g_languages; }
+const Release* FoundRelease() { return g_release; }
 
 void FindLanguages(const GameFiles& game) {
     const kernel::Disc* disc = kernel::MountedDisc();
     std::error_code ec;
-    for (const GameLanguage& l : kGame.languages)
-        if (disc ? disc->Find(l.folder) != nullptr : fs::is_directory(game.dir / l.folder, ec)) g_languages.push_back(l);
+    for (const GameLanguage& l : kGame.language_files)
+        if (disc ? disc->Find(l.folder) != nullptr : fs::is_directory(game.dir / l.folder, ec)) g_languages.push_back(l.id);
+}
+
+const std::vector<uint32_t>& Languages() {
+    if (g_release && !g_release->languages.empty()) return g_release->languages;
+    return g_languages.empty() ? kGame.languages : g_languages;
+}
+
+std::vector<GameLanguage> LanguageFiles() {
+    std::vector<GameLanguage> list;
+    for (const GameLanguage& l : kGame.language_files)
+        if (std::find(g_languages.begin(), g_languages.end(), l.id) != g_languages.end()) list.push_back(l);
+    return list;
 }
 
 std::string Sha1(const std::vector<uint8_t>& data) {
@@ -92,16 +112,17 @@ std::string Sha1(const std::vector<uint8_t>& data) {
 }
 
 bool FindGame(GameFiles& game) {
-    fs::path assets = FindFolder("assets");
-    std::vector<fs::path> isos;
+    fs::path assets = FindFolder(IMAGE_ASSETS);
+    std::vector<fs::path> images;
     std::error_code ec;
     if (!assets.empty())
         for (auto& e : fs::directory_iterator(assets, ec)) {
             std::wstring ext = e.path().extension().wstring();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
-            if (ext == L".iso" && e.is_regular_file(ec)) isos.push_back(e.path());
+            if (ext == L".iso" && e.is_regular_file(ec)) images.push_back(e.path());
         }
-    std::sort(isos.begin(), isos.end());
+    std::sort(images.begin(), images.end());
+    for (const fs::path& package : xex::ArcadeGamesIn(assets)) images.push_back(package);
 
     // extracted files before images
     GameFiles other;
@@ -109,10 +130,13 @@ bool FindGame(GameFiles& game) {
     fs::path other_name;
     auto consider = [&](const fs::path& name, std::vector<uint8_t> xex, std::unique_ptr<kernel::Disc> disc) {
         std::string sha = Sha1(xex);
-        bool match = sha == kImageSha1;
-        LOGR("Game: %s in %s, sha1 %s%s", IMAGE_XEX, name.string().c_str(), sha.c_str(), match ? "" : ", another release");
+        const Release* release = sha == kImageSha1 ? nullptr : ReleaseWith(sha);
+        bool match = sha == kImageSha1 || release;
+        const char* note = match ? "" : ", another release";
+        LOGR("Game: %s in %s, sha1 %s%s", IMAGE_XEX, name.string().c_str(), sha.c_str(), note);
         if (match) {
-            game = {assets, std::move(xex)};
+            game = {assets, std::move(xex), {}, release ? release->config : nullptr};
+            g_release = release;
             kernel::MountDisc(std::move(disc));
             return true;
         }
@@ -128,6 +152,7 @@ bool FindGame(GameFiles& game) {
     fs::path release_dir;
     std::vector<uint8_t> release_xex;
     for (const Release& r : kGame.releases) {
+        if (!r.folder || std::string_view(r.xex) != IMAGE_XEX) continue;
         fs::path folder = FindFolder(r.folder);
         if (release || folder.empty()) continue;
         std::vector<fs::path> dirs = {folder};
@@ -140,14 +165,16 @@ bool FindGame(GameFiles& game) {
             }
     }
     auto start_release = [&] {
-        LOGR("Game: %s in %s, the release %s builds", release->xex, release_dir.string().c_str(), release->config);
+        const char* config = release->config ? release->config : "the game's config";
+        LOGR("Game: %s in %s, the release %s builds", release->xex, release_dir.string().c_str(), config);
         game = {release_dir, std::move(release_xex), {}, release->config};
+        g_release = release;
         return true;
     };
 
     std::vector<uint8_t> xex;
     bool extracted = !assets.empty() && ReadHostFile(assets / IMAGE_XEX, xex);
-    if (release && ((extracted && Sha1(xex) == kImageSha1) || !isos.empty())) {
+    if (release && ((extracted && Sha1(xex) == kImageSha1) || !images.empty())) {
         int pick = Choose(L"Which version do you want to start?", {kGame.short_title, release->name});
         if (pick < 0) return false;
         if (pick == 1) return start_release();
@@ -156,18 +183,18 @@ bool FindGame(GameFiles& game) {
         AddUpdate(assets, game);
         return true;
     }
-    for (const fs::path& iso : isos) {
+    for (const fs::path& image : images) {
         auto disc = std::make_unique<kernel::Disc>();
         std::string error;
-        if (!disc->Open(iso, error)) {
-            LOGR("game: %s: %s", iso.string().c_str(), error.c_str());
+        if (!disc->Open(image, error)) {
+            LOGR("game: %s: %s", image.string().c_str(), error.c_str());
             continue;
         }
         if (!disc->Load(IMAGE_XEX, xex)) {
-            LOGR("game: %s has no %s", iso.string().c_str(), IMAGE_XEX);
+            LOGR("game: %s has no %s", image.string().c_str(), IMAGE_XEX);
             continue;
         }
-        if (!consider(iso, std::move(xex), std::move(disc))) continue;
+        if (!consider(image, std::move(xex), std::move(disc))) continue;
         AddUpdate(assets, game);
         return true;
     }

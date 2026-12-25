@@ -21,7 +21,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SKIP_DIRS = {".git", "__pycache__", "out", "build", ".vs", ".vscode", ".idea"}
-SKIP_FILES = {"sdk_games.toml"}
+SKIP_FILES = {"sdk_games.toml"}  # the local registry, not part of the SDK
 SRC_EXT = {".cpp", ".cc", ".c", ".h", ".hpp", ".inl", ".cmake", ".py"}
 OVERRIDE_RE = re.compile(r"(?:PPC_FUNC\(\s*GUEST\(\s*|HLE_(?:FUNC|AFTER)\(\s*)(\w+)")
 LOG_FIRST_RE = re.compile(r"\bLOG_FIRST\s*\(")
@@ -48,7 +48,7 @@ def load_games(path):
         pin = load_toml(root / "sdk.toml") if (root / "sdk.toml").exists() else {}
         s = pin.get("sdk", {})
         games.append({
-            "name": g["name"], "root": root, "images": g.get("images", []), "harness": g.get("harness", ""),
+            "name": g["name"], "root": root, "images": g.get("images", []),
             "names": g.get("names", []) + [g["name"]], "pin_file": root / "sdk.toml", "has_pin": bool(pin),
             "pin": s.get("version", ""), "copy": root / s.get("path", "sdk"), "overrides": set(pin.get("overrides", [])),
         })
@@ -290,8 +290,6 @@ def cmd_downstream(args, games, master, version):
         print(f"{copied} copied into {g['copy']}; sdk.toml pin {old} -> {version}")
     print("Next, run these yourself:")
     print(f'  cd /d "{g["root"]}" && build.bat')
-    if g["harness"]:
-        print(f"  {g['harness']}   (from {g['root']}, on Linux)")
 
 
 def main():

@@ -45,6 +45,10 @@ struct Target {
     D3D12_RESOURCE_STATES fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
     float range = 1;
     uint64_t tag = ~0ull;
+    uint32_t draws = 0;       // since its last resolve
+    uint32_t soft_draws = 0;  // of those, passes that shrank or blurred an upscaled resolve
+    bool drawn = false;   // since its last resolve
+    bool waited = false;  // a draw into it was left out since then, its shaders still building
 };
 
 class Context {

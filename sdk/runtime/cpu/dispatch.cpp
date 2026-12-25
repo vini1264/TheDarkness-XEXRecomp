@@ -1,6 +1,5 @@
 #include "cpu/dispatch.h"
 
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -8,7 +7,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 
 #include <xmmintrin.h>
 
@@ -16,6 +14,9 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <fstream>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string_view>
@@ -23,11 +24,11 @@
 #include <utility>
 #include <vector>
 
+#include "app/app.h"
 #include "core/log.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
 
-#ifdef _WIN32
 // CRT functions the game DLL calls, forwarded
 #pragma comment(linker, "/EXPORT:memcpy=vcruntime140.memcpy")
 #pragma comment(linker, "/EXPORT:memmove=vcruntime140.memmove")
@@ -37,7 +38,6 @@
 #pragma comment(linker, "/EXPORT:fmaf=ucrtbase.fmaf")
 #pragma comment(linker, "/EXPORT:exp2f=ucrtbase.exp2f")
 #pragma comment(linker, "/EXPORT:log2f=ucrtbase.log2f")
-#endif
 
 namespace {
 
@@ -45,20 +45,14 @@ std::vector<PPCFunc*> g_table;
 std::vector<PPCFunc*> g_imports;
 uint32_t g_lo = 0;
 uint32_t g_hi = 0;
-#ifdef _WIN32
 const PPCFuncMapping* g_mappings = nullptr;
 const PPCImport* g_import_list = nullptr;
 PPCFunc* const* g_bodies = nullptr;
 const uint8_t* g_exact = nullptr;
 const uint32_t* g_symbols = nullptr;
+const PPCResumePoint* g_resume_points = nullptr;
+size_t g_resume_count = 0;
 uint32_t g_entry = 0;
-#else
-const PPCFuncMapping* g_mappings = PPCFuncMappings;
-const PPCImport* g_import_list = PPCImports;
-PPCFunc* const* g_bodies = PPCBodies;
-const uint32_t* g_symbols = PPCSymbols;
-uint32_t g_entry = PPCEntryPoint;
-#endif
 
 #ifdef IMAGE_LAYOUT_KEYS
 static_assert(IMAGE_LAYOUT_KEYS <= dispatch::kMaxLayoutKeys);
@@ -103,11 +97,13 @@ const Export* FindEntry(kernel::Library lib, uint32_t ordinal) {
     return it == Exports().end() ? nullptr : &it->second;
 }
 
-// one stub per missing import, so the trap names it
-constexpr uint32_t kMaxImports = 2048;
+// one stub per missing import, the trap names it
+constexpr uint32_t kMaxMissing = 2048;
+std::array<PPCImport, kMaxMissing> g_missing;
+uint32_t g_missing_count = 0;
 
 [[noreturn]] void MissingImport(PPCContext& ctx, uint32_t slot) {
-    const PPCImport& im = g_import_list[slot];
+    const PPCImport& im = g_missing[slot];
     LOGE("%s export 0x%X is not implemented, called from %08X", im.library, im.ordinal, uint32_t(ctx.lr));
     ppc_trap(ctx, uint32_t(ctx.lr), "unimplemented import");
 }
@@ -122,33 +118,67 @@ constexpr std::array<PPCFunc*, sizeof...(N)> MissingStubs(std::integer_sequence<
     return {&MissingStub<N>...};
 }
 
-constexpr auto kMissingStubs = MissingStubs(std::make_integer_sequence<uint32_t, kMaxImports>{});
+constexpr auto kMissingStubs = MissingStubs(std::make_integer_sequence<uint32_t, kMaxMissing>{});
+
+PPCFunc* BindImport(const PPCImport& im) {
+    if (PPCFunc* fn = kernel::FindExport(kernel::LibraryFromName(im.library), im.ordinal)) return fn;
+    LOGR("imports: %s 0x%X is not implemented", im.library, im.ordinal);
+    if (g_missing_count == kMaxMissing) {
+        LOGE("imports: more than %u missing imports, raise kMaxMissing", kMaxMissing);
+        std::abort();
+    }
+    g_missing[g_missing_count] = im;
+    return kMissingStubs[g_missing_count++];
+}
 
 void BindImports() {
-    size_t missing = 0;
-    for (uint32_t i = 0; g_import_list[i].library; i++) {
-        const PPCImport& im = g_import_list[i];
-        kernel::Library lib = kernel::LibraryFromName(im.library);
-        PPCFunc* fn = kernel::FindExport(lib, im.ordinal);
-        if (!fn) {
-            missing++;
-            LOGR("imports: %s 0x%X is not implemented", im.library, im.ordinal);
-            if (i >= kMaxImports) {
-                LOGE("imports: more than %u imports, raise kMaxImports", kMaxImports);
-                std::abort();
-            }
-            fn = kMissingStubs[i];
-        }
-        g_imports.push_back(fn);
+    for (const PPCImport* im = g_import_list; im->library; im++) g_imports.push_back(BindImport(*im));
+    LOGR("imports: %zu bound, %u missing", g_imports.size() - g_missing_count, g_missing_count);
+}
+
+// the title's own DLLs whose images are loaded
+constexpr uint32_t kMaxModules = 16;
+std::array<std::atomic<const dispatch::Module*>, kMaxModules> g_modules;
+
+const dispatch::Module* ModuleAt(uint32_t va) {
+    for (auto& slot : g_modules) {
+        const dispatch::Module* m = slot.load(std::memory_order_acquire);
+        if (m && m->Has(va)) return m;
     }
-    LOGR("imports: %zu bound, %zu missing", g_imports.size() - missing, missing);
+    return nullptr;
+}
+
+bool InTitle(uint32_t va) { return va >= g_lo && va < g_hi; }
+
+template <typename T>
+T* Exported(HMODULE dll, const char* name) {
+    return reinterpret_cast<T*>(GetProcAddress(dll, name));
+}
+
+// tables from xex_recomp --module
+std::unique_ptr<dispatch::Module> ReadModule(HMODULE dll) {
+    auto* mappings = Exported<const PPCFuncMapping>(dll, "PPCFuncMappings");
+    auto* imports = Exported<const PPCImport>(dll, "PPCImports");
+    auto* bound = Exported<PPCFunc*>(dll, "PPCModuleImports");
+    auto* lo = Exported<const uint32_t>(dll, "PPCCodeBase");
+    auto* hi = Exported<const uint32_t>(dll, "PPCCodeEnd");
+    auto* entry = Exported<const uint32_t>(dll, "PPCEntryPoint");
+    if (!mappings || !imports || !bound || !lo || !hi || !entry) return nullptr;
+    auto m = std::make_unique<dispatch::Module>();
+    m->entry = *entry;
+    m->lo = *lo;
+    m->hi = *hi;
+    m->table.assign((m->hi - m->lo) / 4, nullptr);
+    for (const PPCFuncMapping* f = mappings; f->host; f++)
+        if (m->Has(f->guest)) m->table[(f->guest - m->lo) / 4] = f->host;
+    for (; imports->library; imports++) *bound++ = BindImport(*imports);
+    return m;
 }
 
 }  // namespace
 
 namespace dispatch {
 
-#ifdef _WIN32
 // data comes by name; delay-load imports carry only functions
 bool Load(const std::filesystem::path& dll) {
     HMODULE m = LoadLibraryW(dll.c_str());
@@ -161,6 +191,7 @@ bool Load(const std::filesystem::path& dll) {
     g_bodies = reinterpret_cast<PPCFunc* const*>(GetProcAddress(m, "PPCBodies"));
     g_exact = reinterpret_cast<const uint8_t*>(GetProcAddress(m, "PPCExactCallees"));
     g_symbols = reinterpret_cast<const uint32_t*>(GetProcAddress(m, "PPCSymbols"));
+    g_resume_points = reinterpret_cast<const PPCResumePoint*>(GetProcAddress(m, "PPCResumePoints"));
     if (!g_mappings || !g_import_list || !lo || !hi || !entry || !g_bodies || !g_exact || !g_symbols) return false;
     auto* key = reinterpret_cast<const char*>(GetProcAddress(m, "PPCSymbolsKey"));
     if (!key || std::string_view(key) != IMAGE_SYMBOLS_KEY) {
@@ -168,6 +199,8 @@ bool Load(const std::filesystem::path& dll) {
              dll.filename().c_str(), key ? key : "unmarked", IMAGE_SYMBOLS_KEY);
         return false;
     }
+    if (!g_resume_points) return false;
+    while (g_resume_points[g_resume_count].at) g_resume_count++;
 #ifdef IMAGE_LAYOUT_KEYS
     if (!TakeLayout(reinterpret_cast<const uint32_t*>(GetProcAddress(m, "PPCLayout")))) return false;
 #endif
@@ -176,31 +209,21 @@ bool Load(const std::filesystem::path& dll) {
     g_entry = *entry;
     return true;
 }
-#endif
 
 uint32_t EntryPoint() { return g_entry; }
-bool InCode(uint32_t va) { return va >= g_lo && va < g_hi; }
+bool InCode(uint32_t va) { return InTitle(va) || ModuleAt(va); }
 PPCFunc* const* Table() { return g_table.data(); }
 PPCFunc* const* Imports() { return g_imports.data(); }
 
 void Init() {
-#ifndef _WIN32
-    g_lo = PPCCodeBase;
-    g_hi = PPCCodeEnd;
-#ifdef IMAGE_LAYOUT_KEYS
-    if (!TakeLayout(PPCLayout)) std::abort();
-#endif
-#endif
     g_table.assign((g_hi - g_lo) / 4, nullptr);
     size_t n = 0;
     for (const PPCFuncMapping* m = g_mappings; m->host; m++, n++) {
-        if (InCode(m->guest)) g_table[(m->guest - g_lo) / 4] = m->host;
-#ifdef _WIN32
+        if (InTitle(m->guest)) g_table[(m->guest - g_lo) / 4] = m->host;
         if (g_exact[n] && m->host != m->body) {
             LOGE("dispatch: sub_%08X has a host override the recompiler did not see, name it in [symbols]", m->guest);
             std::abort();
         }
-#endif
     }
     LOGR("dispatch: %zu functions over %08X..%08X", n, g_lo, g_hi);
     BindImports();
@@ -208,13 +231,48 @@ void Init() {
 
 PPCFunc* Body(uint32_t index) { return g_bodies[index]; }
 
+const PPCResumePoint* ResumePoint(uint32_t at) {
+    const PPCResumePoint* end = g_resume_points + g_resume_count;
+    auto before = [](const PPCResumePoint& p, uint32_t va) { return p.at < va; };
+    const PPCResumePoint* p = std::lower_bound(g_resume_points, end, at, before);
+    return p != end && p->at == at ? p : nullptr;
+}
+
 uint32_t Symbol(uint32_t index) { return g_symbols[index]; }
 
 uint32_t g_layout[kMaxLayoutKeys] = {};
 
 PPCFunc* Find(uint32_t guest) {
-    if (!InCode(guest) || (guest & 3)) return nullptr;
-    return g_table[(guest - g_lo) / 4];
+    if (guest & 3) return nullptr;
+    if (InTitle(guest)) return g_table[(guest - g_lo) / 4];
+    const Module* m = ModuleAt(guest);
+    return m ? m->table[(guest - m->lo) / 4] : nullptr;
+}
+
+// called by one thread at a time (kernel/modules.cpp)
+const Module* LoadModule(const std::filesystem::path& dll) {
+    static std::map<HMODULE, std::unique_ptr<Module>> loaded;
+    HMODULE handle = LoadLibraryW(dll.c_str());
+    if (!handle) return nullptr;
+    auto [it, first] = loaded.try_emplace(handle);
+    if (first) it->second = ReadModule(handle);
+    return it->second.get();
+}
+
+bool Activate(const Module& module) {
+    for (auto& slot : g_modules) {
+        const Module* none = nullptr;
+        if (slot.compare_exchange_strong(none, &module)) return true;
+    }
+    LOGE("dispatch: more than %u title DLLs loaded", kMaxModules);
+    return false;
+}
+
+void Deactivate(const Module& module) {
+    for (auto& slot : g_modules) {
+        const Module* active = &module;
+        if (slot.compare_exchange_strong(active, nullptr)) return;
+    }
 }
 
 uint32_t HostThunk(PPCFunc* fn) {
@@ -271,7 +329,7 @@ uint32_t ExportAddress(Library lib, uint32_t ordinal) {
 }
 
 uint64_t CallGuest(PPCContext& ctx, uint32_t fn, const uint32_t* args, size_t count) {
-    constexpr uint32_t kLinkArea = 0x50;
+    constexpr uint32_t kLinkArea = 0x60;
     uint64_t saved_args[kRegisterArgs];
     std::memcpy(saved_args, &ctx.r[3], sizeof(saved_args));
     uint64_t saved_lr = ctx.lr;
@@ -280,6 +338,7 @@ uint64_t CallGuest(PPCContext& ctx, uint32_t fn, const uint32_t* args, size_t co
     uint32_t frame = (kLinkArea + stack_args * kStackSlot + 15) & ~15u;
     uint32_t sp = uint32_t(saved_sp) - frame;
     W32(sp, uint32_t(saved_sp));
+    W32(uint32_t(saved_sp) - 8, uint32_t(saved_lr));  // exceptions unwind on to the title code that called the host
     for (uint32_t i = 0; i < count; i++) {
         if (i < kRegisterArgs) {
             ctx.r[3 + i] = args[i];
@@ -289,7 +348,7 @@ uint64_t CallGuest(PPCContext& ctx, uint32_t fn, const uint32_t* args, size_t co
         W64(slot, args[i]);
     }
     ctx.r[1] = sp;
-    ctx.lr = 0;
+    ctx.lr = 0;  // blr returns through the host stack; marks this frame
     ppc_icall(ctx, g_base, fn);
     uint64_t result = ctx.r[3];
     std::memcpy(&ctx.r[3], saved_args, sizeof(saved_args));
@@ -298,26 +357,40 @@ uint64_t CallGuest(PPCContext& ctx, uint32_t fn, const uint32_t* args, size_t co
     return result;
 }
 
-void LogGuestStack(PPCContext& ctx, int frames) {
-    LOGE("  r1 %08X lr %08X ctr %08X r3 %08X r4 %08X r5 %08X r6 %08X", uint32_t(ctx.r[1]), uint32_t(ctx.lr),
-         uint32_t(ctx.ctr), uint32_t(ctx.r[3]), uint32_t(ctx.r[4]), uint32_t(ctx.r[5]), uint32_t(ctx.r[6]));
+std::vector<GuestFrame> GuestStack(const PPCContext& ctx, int frames) {
+    std::vector<GuestFrame> out;
     uint32_t sp = uint32_t(ctx.r[1]);
     for (int i = 0; i < frames && mem::IsCommitted(sp); i++) {
         uint32_t back = R32(sp);
         if (back <= sp || !mem::IsCommitted(back - 8)) break;
         uint32_t ret = R32(back - 8);
-        if (dispatch::InCode(ret)) LOGE("  frame %08X returns to %08X", back, ret);
+        if (dispatch::InCode(ret)) out.push_back({back, ret});
         sp = back;
     }
+    return out;
+}
+
+void LogGuestStack(PPCContext& ctx, int frames) {
+    LOGE("  r1 %08X lr %08X ctr %08X r3 %08X r4 %08X r5 %08X r6 %08X", uint32_t(ctx.r[1]), uint32_t(ctx.lr),
+         uint32_t(ctx.ctr), uint32_t(ctx.r[3]), uint32_t(ctx.r[4]), uint32_t(ctx.r[5]), uint32_t(ctx.r[6]));
+    for (const GuestFrame& f : GuestStack(ctx, frames)) LOGE("  frame %08X returns to %08X", f.at, f.returns_to);
 }
 
 }  // namespace kernel
+
+// the next build reads it (cmake/XexRecomp.cmake)
+static void RecordMissed(uint32_t target) {
+    const dispatch::Module* m = ModuleAt(target);
+    std::ofstream f(app::ExeDir() / "missed.txt", std::ios::app);
+    f << std::hex << (m ? m->entry : g_entry) << " " << target << "\n";
+    LOGE("%08X is in missed.txt now, build again to recompile it", target);
+}
 
 void ppc_icall(PPCContext& ctx, uint8_t* base, uint32_t target) {
     if (PPCFunc* f = dispatch::Find(target)) return f(ctx, base);
     if (PPCFunc* f = HostThunkFn(target)) return f(ctx, base);
     LOGE("indirect call to %08X has no recompiled function (lr %08X)", target, uint32_t(ctx.lr));
-    LOGE("add 0x%X to [functions] in the image's config/*.toml and rebuild", target);
+    if (dispatch::InCode(target)) RecordMissed(target);
     ppc_trap(ctx, target, "indirect call to unknown code");
 }
 
@@ -327,9 +400,7 @@ void ppc_trap(PPCContext& ctx, uint32_t va, const char* what) {
     LOGE("guest trap at %08X: %s", va, what);
     kernel::LogGuestStack(ctx, 32);
     logx::Flush();
-#ifdef _WIN32
     __debugbreak();
-#endif
     std::abort();
 }
 

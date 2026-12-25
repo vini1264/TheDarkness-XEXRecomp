@@ -1,5 +1,5 @@
 #pragma once
-// x64 jump buffer; forwarded to vcruntime
+// the C runtime's x64 jump buffer; clang passes _setjmp the frame, and the executable forwards it to vcruntime
 
 struct alignas(16) _SETJMP_FLOAT128 {
     unsigned long long Part[2];

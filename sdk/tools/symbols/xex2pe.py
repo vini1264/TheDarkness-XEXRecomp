@@ -1,8 +1,8 @@
-# Flat PE of a XEX for Ghidra, with functions and config names as exports.
+# Flat PE of a XEX for Ghidra: the loaded image at its base, recompiler functions and config names as exports.
 # usage, from the game repo after a build:
 #   xex_symbols --image assets/default.xex --out image.bin
 #   python sdk/tools/symbols/xex2pe.py config/game.toml image.bin game.exe
-# language in Ghidra: PowerPC big endian 64 bit, 32 bit addresses
+# Ghidra imports it as a PE; pick PowerPC big endian 64 bit with 32 bit addresses as the language.
 import re
 import struct
 import sys
@@ -42,7 +42,7 @@ for name, va in cfg['symbols'].items():
 exp = sorted(names)
 nm = [names[a].encode() for a in exp]
 order = sorted(range(len(exp)), key=lambda i: nm[i])
-# export directory, page aligned after the image
+# export directory (40 bytes), address table, name pointers, ordinals and names, page aligned after the image
 ert = isize
 eat = ert + 40
 npt = eat + 4 * len(exp)
@@ -59,7 +59,7 @@ edata += b''.join(struct.pack('<H', i) for i in order)
 edata += strs
 esz = (len(edata) + 0xFFF) & ~0xFFF
 
-# PE32 optional header and data directories
+# PE32 optional header, then the export directory entry and 15 empty ones
 opt = struct.pack('<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII', 0x10B, 14, 0, isize, 0, 0, entry - base, 0x1000, 0x1000, base,
                   0x1000, 0x1000, 4, 0, 0, 0, 4, 0, 0, ert + esz, 0x1000, 0, 2, 0, 0x100000, 0x1000, 0x100000, 0x1000,
                   0, 16)

@@ -13,6 +13,8 @@
 
 namespace gpu {
 
+constexpr bool kWideTaps = false;      // HeldResolve keeps the glows at 1x instead
+constexpr bool kBarycentrics = false;  // the prebuilt shaders go without
 constexpr uint32_t kQuerySlots = 4096;  // occlusion query numbers wrap here
 
 inline uint32_t TitleSamples(uint64_t host, float scale) {
@@ -51,7 +53,7 @@ private:
     std::unordered_set<uint64_t> lookups_;
 };
 
-// CreateShader and Info on the title's thread, the rest on the render thread
+// CreateShader and Info: title's thread, the rest: render thread
 class Backend {
 public:
     virtual ~Backend() = default;
@@ -79,6 +81,8 @@ public:
     virtual void Resolve(const State& s, const ResolveArgs& r) = 0;
     // texture copies through guest memory
     virtual void Copy(const CopyArgs&) {}
+    // lands exports the CPU is about to read, waits for the GPU
+    virtual void ReadExports(uint32_t /*base*/) {}
     virtual void Present(const uint32_t front[6]) = 0;
     virtual void SetGamma(const uint16_t* /*ramp*/) {}
     virtual void BeginQuery(uint32_t query) = 0;
@@ -87,7 +91,11 @@ public:
     // big endian fence, written once the commands before ran
     virtual void Signal(uint32_t* where, uint32_t value) { *where = value; }
     virtual void PassSignals() {}
+    // the oldest one not run yet passes now; true while later ones wait
+    virtual bool PassNextSignal() { return false; }
     virtual void Run(std::function<void(Backend&, uint64_t)> job) { job(*this, 0); }
+    // n values at p for RenderHooks::Command, in order with the draws
+    virtual void HookCommand(const State&, uint32_t /*id*/, const float* /*p*/, uint32_t /*n*/) {}
     // any thread
     virtual bool Lost() { return false; }
 };
@@ -95,16 +103,29 @@ public:
 std::unique_ptr<Backend> CreateBackend();
 std::unique_ptr<Backend> CreateD3D11Backend();
 std::unique_ptr<Backend> CreateVulkanBackend();
-// always D3D12 with an extension
-app::Renderer Renderer(app::Renderer setting);
 bool Supported(app::Renderer r);
 void LogSupport();
+// setting's backend, null for one this build lacks
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting);
 // records on the title's thread, runs on a render thread (threaded.cpp)
 std::unique_ptr<Backend> Threaded(app::Renderer renderer);
 [[noreturn]] void NoRenderer();
 
-// F3 frame capture
+// nits
+struct HdrDisplay {
+    bool on = false;
+    float peak = 1000;
+    float paper = 200;
+};
+// render thread; looked up again on a monitor or HDR change
+HdrDisplay UpdateHdrDisplay();
+bool HdrOn();  // what the last look up found, any thread
+// frame t0, overlay t1; b1: SDR white, peak nits, SDR mode
+extern const char kHdr10Hlsl[];
+// three float4 rows; false leaves them alone
+bool FrameColour(float rows[12]);
+
+// F3: save the next frame under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};
 
 }  // namespace gpu

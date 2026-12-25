@@ -28,7 +28,7 @@ private:
 
     Words a_;
     Words b_;
-    std::vector<int32_t> link_;  // -1 none
+    std::vector<int32_t> link_;   // -1 none
     std::vector<int32_t> blink_;
     std::map<uint32_t, uint32_t> data_;
     std::unordered_map<uint32_t, uint32_t> calls_;

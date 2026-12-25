@@ -10,8 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cwchar>
-#include <cwctype>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -34,8 +33,6 @@ const char* kModes[] = {"fullscreen", "borderless", "windowed"};
 const char* kRenderers[] = {"d3d11", "d3d12", "vulkan"};
 
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
-
-bool OnWine() { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr; }
 
 // "keyboard", "controllerN", joined by '+', or "none"
 std::string PortName(const Port& p) {
@@ -102,6 +99,8 @@ Settings& Get() {
     return s;
 }
 
+bool OnWine() { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr; }
+
 Renderer DefaultRenderer() {
     if (OnWine() && gpu::Supported(Renderer::Vulkan)) return Renderer::Vulkan;
     return gpu::Supported(Renderer::D3D12) ? Renderer::D3D12 : Renderer::D3D11;
@@ -115,15 +114,19 @@ void Load() {
     } catch (...) {
         return;
     }
+    s.monitor = t["monitor"].value_or(s.monitor);
+    // V1 kept the display's number
+    if (int64_t number = t["monitor"].value_exact<int64_t>().value_or(0)) s.monitor = "\\\\.\\DISPLAY" + std::to_string(number);
     std::string mode = t["display_mode"].value_or(std::string(kModes[uint32_t(s.display_mode)]));
     for (uint32_t i = 0; i < 3; i++)
         if (mode == kModes[i]) s.display_mode = DisplayMode(i);
-    s.monitor = t["monitor"].value_or(s.monitor);
     s.width = t["width"].value_or(s.width);
     s.height = t["height"].value_or(s.height);
     s.render_percent = t["render_percent"].value_or(s.render_percent);
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
+    s.colour_blind = std::min(t["colour_blind"].value_or(s.colour_blind), 3u);
     s.vsync = t["vsync"].value_or(s.vsync);
+    s.hdr_output = t["hdr_output"].value_or(s.hdr_output);
     std::string renderer = t["renderer"].value_or(std::string(kRenderers[uint32_t(s.renderer)]));
     for (uint32_t i = 0; i < 3; i++)
         if (renderer == kRenderers[i]) s.renderer = Renderer(i);
@@ -154,13 +157,15 @@ namespace {
 
 toml::table Table() {
     const Settings& s = Get();
-    toml::table t{{"display_mode", kModes[uint32_t(s.display_mode)]},
-                  {"monitor", int64_t(s.monitor)},
+    toml::table t{{"monitor", s.monitor},
+                  {"display_mode", kModes[uint32_t(s.display_mode)]},
                   {"width", int64_t(s.width)},
                   {"height", int64_t(s.height)},
                   {"render_percent", int64_t(s.render_percent)},
                   {"fps_cap", int64_t(s.fps_cap)},
+                  {"colour_blind", int64_t(s.colour_blind)},
                   {"vsync", s.vsync},
+                  {"hdr_output", s.hdr_output},
                   {"renderer", kRenderers[uint32_t(s.renderer)]},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},
@@ -201,37 +206,47 @@ void LogSettings() {
         if (!line.empty()) LOGR("  %s", line.c_str());
 }
 
-namespace {
-
-uint32_t DisplayNumber(const wchar_t* device) {
-    const wchar_t* p = device + wcslen(device);
-    while (p > device && iswdigit(p[-1])) p--;
-    return *p ? uint32_t(wcstoul(p, nullptr, 10)) : 0;
-}
-
-struct Found {
-    std::vector<std::pair<HMONITOR, Monitor>> monitors;
-};
-
-BOOL CALLBACK AddMonitor(HMONITOR mon, HDC, LPRECT, LPARAM data) {
+Mode Desktop() {
+    HMONITOR mon = static_cast<HMONITOR>(FindMonitor(Get().monitor));
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) return TRUE;
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
-    Monitor m{DisplayNumber(mi.szDevice), uint32_t(mi.rcMonitor.right - mi.rcMonitor.left),
-              uint32_t(mi.rcMonitor.bottom - mi.rcMonitor.top), (mi.dwFlags & MONITORINFOF_PRIMARY) != 0};
-    if (EnumDisplaySettingsW(mi.szDevice, ENUM_REGISTRY_SETTINGS, &dm)) m.width = dm.dmPelsWidth, m.height = dm.dmPelsHeight;
-    reinterpret_cast<Found*>(data)->monitors.push_back({mon, m});
+    if (GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_REGISTRY_SETTINGS, &dm))
+        return {dm.dmPelsWidth, dm.dmPelsHeight};
+    return {uint32_t(GetSystemMetrics(SM_CXSCREEN)), uint32_t(GetSystemMetrics(SM_CYSCREEN))};
+}
+
+namespace {
+
+BOOL CALLBACK AddMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM list) {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!GetMonitorInfoW(monitor, &mi)) return TRUE;
+    bool saved = EnumDisplaySettingsW(mi.szDevice, ENUM_REGISTRY_SETTINGS, &dm) && dm.dmPelsWidth;
+    // a monitor that was only just plugged in has no saved mode
+    if (!saved && !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) return TRUE;
+    Monitor m{{}, 0, {dm.dmPelsWidth, dm.dmPelsHeight}, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0};
+    for (const wchar_t* c = mi.szDevice; *c; c++) m.device += char(*c);
+    m.number = std::atoi(m.device.c_str() + m.device.find_last_not_of("0123456789") + 1);
+    reinterpret_cast<std::vector<Monitor>*>(list)->push_back(m);
     return TRUE;
 }
 
-Found FindMonitors() {
-    Found found;
-    EnumDisplayMonitors(nullptr, nullptr, AddMonitor, LPARAM(&found));
-    std::sort(found.monitors.begin(), found.monitors.end(),
-              [](const auto& a, const auto& b) { return a.second.number < b.second.number; });
-    return found;
+struct MonitorSearch {
+    std::wstring device;
+    HMONITOR found;
+};
+
+BOOL CALLBACK MatchMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM param) {
+    MonitorSearch& search = *reinterpret_cast<MonitorSearch*>(param);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(monitor, &mi) || search.device != mi.szDevice) return TRUE;
+    search.found = monitor;
+    return FALSE;
 }
 
 }  // namespace
@@ -248,7 +263,9 @@ std::vector<Monitor> Monitors() {
     std::lock_guard<std::mutex> guard(lock);
     if (uint32_t gen = g_display_gen; list.empty() || gen != read) {
         list.clear();
-        for (const auto& [mon, m] : FindMonitors().monitors) list.push_back(m);
+        EnumDisplayMonitors(nullptr, nullptr, AddMonitor, LPARAM(&list));
+        if (list.empty()) list.push_back({"", 1, Desktop(), true});
+        std::sort(list.begin(), list.end(), [](const Monitor& a, const Monitor& b) { return a.number < b.number; });
         read = gen;
     }
     return list;
@@ -256,34 +273,21 @@ std::vector<Monitor> Monitors() {
 
 int MonitorIndex(const std::vector<Monitor>& list) {
     for (size_t i = 0; i < list.size(); i++)
-        if (list[i].number == Get().monitor) return int(i);
+        if (list[i].device == Get().monitor) return int(i);
     for (size_t i = 0; i < list.size(); i++)
         if (list[i].primary) return int(i);
     return list.empty() ? -1 : 0;
 }
 
 std::string MonitorName(const Monitor& m) {
-    return std::to_string(m.number) + ": " + std::to_string(m.width) + "x" + std::to_string(m.height) +
+    return std::to_string(m.number) + ": " + std::to_string(m.desktop.width) + "x" + std::to_string(m.desktop.height) +
            (m.primary ? " (Primary)" : "");
 }
 
-void* GameMonitor() {
-    uint32_t number = Get().monitor;
-    if (number)
-        for (const auto& [mon, m] : FindMonitors().monitors)
-            if (m.number == number) return mon;
-    return MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-}
-
-Mode Desktop() {
-    HMONITOR mon = static_cast<HMONITOR>(GameMonitor());
-    MONITORINFOEXW mi{};
-    mi.cbSize = sizeof(mi);
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_REGISTRY_SETTINGS, &dm))
-        return {dm.dmPelsWidth, dm.dmPelsHeight};
-    return {uint32_t(GetSystemMetrics(SM_CXSCREEN)), uint32_t(GetSystemMetrics(SM_CYSCREEN))};
+void* FindMonitor(const std::string& device) {
+    MonitorSearch search{std::wstring(device.begin(), device.end()), nullptr};
+    if (!device.empty()) EnumDisplayMonitors(nullptr, nullptr, MatchMonitor, LPARAM(&search));
+    return search.found ? search.found : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
 }
 
 // cached until the displays or the chosen monitor change
@@ -291,12 +295,12 @@ std::vector<Mode> Resolutions() {
     static std::mutex lock;
     static std::vector<Mode> list;
     static uint32_t read = 0;
-    static uint32_t read_monitor = 0;
-    const uint32_t monitor = Get().monitor;
+    static std::string read_monitor;
+    const std::string monitor = Get().monitor;
     std::lock_guard<std::mutex> guard(lock);
     if (uint32_t gen = g_display_gen; list.empty() || monitor != read_monitor || gen != read) {
         list.clear();
-        HMONITOR mon = static_cast<HMONITOR>(GameMonitor());
+        HMONITOR mon = static_cast<HMONITOR>(FindMonitor(monitor));
         MONITORINFOEXW mi{};
         mi.cbSize = sizeof(mi);
         if (GetMonitorInfoW(mon, &mi)) {
@@ -327,29 +331,22 @@ Mode Output() {
 }
 
 bool Widescreen() {
-    static std::atomic<uint64_t> key{~0ull};
-    static std::atomic<bool> wide{true};
-    const Settings& s = Get();
-    uint64_t k = uint64_t(s.width) << 32 | s.height;
-    if (key.exchange(k) != k) {
-        Mode m = Output();
-        wide = m.width * 2 >= m.height * 3;
-    }
-    return wide;
+    Mode m = CachedOutput();
+    return m.width * 2 >= m.height * 3;
 }
 
-float DisplayAspect() {
-    if (kGame.display_aspect)
-        if (float aspect = kGame.display_aspect(); aspect > 0) return aspect;
+float FrameAspect() {
+    if (kGame.frame_aspect)
+        if (float aspect = kGame.frame_aspect(); aspect > 0) return aspect;
     return Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
 }
 
-// cached until resolution or monitor changes
+// cached: the desktop mode lookup reads the registry
 Mode CachedOutput() {
     struct Key {
         uint32_t width;
         uint32_t height;
-        uint32_t setting;
+        uint32_t displays;
         HMONITOR monitor;
         bool operator==(const Key&) const = default;
     };
@@ -357,7 +354,7 @@ Mode CachedOutput() {
     static Key key{};
     static Mode mode{};
     const Settings& s = Get();
-    Key now{s.width, s.height, s.monitor, MonitorFromWindow(static_cast<HWND>(Window()), MONITOR_DEFAULTTOPRIMARY)};
+    Key now{s.width, s.height, g_display_gen, MonitorFromWindow(static_cast<HWND>(Window()), MONITOR_DEFAULTTOPRIMARY)};
     std::lock_guard<std::mutex> guard(lock);
     if (!(now == key) || !mode.height) {
         key = now;
@@ -378,9 +375,10 @@ float RenderScale(uint32_t guest_height) {
 
 uint32_t ResolveLanguage(uint32_t setting) {
     uint32_t language = setting ? setting : SystemLanguage();
-    for (const GameLanguage& l : Languages())
-        if (l.id == language) return language;
-    return kEnglish;
+    const std::vector<uint32_t>& shipped = Languages();
+    auto ships = [&](uint32_t l) { return std::find(shipped.begin(), shipped.end(), l) != shipped.end(); };
+    if (ships(language)) return language;
+    return shipped.empty() || ships(kEnglish) ? uint32_t(kEnglish) : shipped.front();
 }
 
 uint32_t BootLanguage() {

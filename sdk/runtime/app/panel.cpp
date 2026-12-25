@@ -1,0 +1,720 @@
+// the settings panel on F10
+#include "app/panel.h"
+
+#include <algorithm>
+#include <atomic>
+#include <iterator>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "app/app.h"
+#include "audio/xaudio2.h"
+#include "core/input.h"
+#include "gpu/backend.h"
+#include "xam/voice.h"
+
+namespace app::panel {
+
+namespace {
+
+std::atomic<bool> g_open{false};
+Colors g_colors;
+std::vector<Tab> g_tabs;
+const char* g_hint = "";
+
+constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
+const char* const kAnisoNames[] = {"OFF", "2x", "4x", "8x", "16x"};
+constexpr Renderer kRenderers[] = {Renderer::D3D12, Renderer::D3D11, Renderer::Vulkan};
+const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
+constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, 360, kFpsCapRefresh, 0};
+// in DisplayMode order
+const char* const kDisplayModeNames[] = {"FULLSCREEN", "BORDERLESS", "WINDOWED"};
+const char* const kColourBlindNames[] = {"OFF", "PROTANOPIA", "DEUTERANOPIA", "TRITANOPIA"};
+// in Language order
+const char* const kLanguageNames[] = {"AUTOMATIC", "ENGLISH", "JAPANESE", "GERMAN", "FRENCH", "SPANISH", "ITALIAN",
+                                      "KOREAN", "TRADITIONAL CHINESE", "PORTUGUESE", "SIMPLIFIED CHINESE", "POLISH",
+                                      "RUSSIAN"};
+const char* const kDumpFormatNames[] = {"PNG", "DDS"};
+constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputMono, audio::kOutputStereo,
+                                      audio::kOutputSurround};
+const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "2.0 STEREO", "5.1 SURROUND"};
+
+// render resolution in percent of the output
+constexpr int kRenderMin = 20;
+constexpr int kRenderMax = 200;
+constexpr int kRenderStep = 5;
+
+enum class RowId {
+    Heading,
+    Monitor,
+    DisplayMode,
+    Resolution,
+    RenderResolution,
+    Vsync,
+    HdrOutput,
+    MaxFps,
+    ColourBlind,
+    Renderer,
+    Aniso,
+    PauseOnFocusLoss,
+    Language,
+    AudioOutput,
+    Microphone,
+    PushToTalk,
+    Player1,  // the four in order
+    Player2,
+    Player3,
+    Player4,
+    TextureReplacement,
+    TextureDumping,
+    DumpFormat,
+};
+
+struct Row {
+    RowId id;
+    const char* label;
+};
+
+constexpr Row kRows[] = {
+    {RowId::Heading, "DISPLAY"},
+    {RowId::Monitor, "MONITOR"},
+    {RowId::DisplayMode, "DISPLAY MODE"},
+    {RowId::Resolution, "RESOLUTION"},
+    {RowId::RenderResolution, "RENDER RESOLUTION"},
+    {RowId::Vsync, "VERTICAL SYNC"},
+    {RowId::HdrOutput, "HDR OUTPUT"},
+    {RowId::MaxFps, "MAX FRAME RATE"},
+    {RowId::ColourBlind, "COLOUR BLIND MODE"},
+    {RowId::Heading, "GRAPHICS"},
+    {RowId::Renderer, "RENDERER"},
+    {RowId::Aniso, "ANISOTROPIC FILTERING"},
+    {RowId::Heading, "GENERAL"},
+    {RowId::PauseOnFocusLoss, "PAUSE ON FOCUS LOSS"},
+    {RowId::Language, "LANGUAGE"},
+    {RowId::AudioOutput, "AUDIO OUTPUT"},
+    {RowId::Microphone, "MICROPHONE"},
+    {RowId::PushToTalk, "PUSH TO TALK"},
+    {RowId::Heading, "INPUT DEVICES"},
+    {RowId::Player1, "PLAYER 1"},
+    {RowId::Player2, "PLAYER 2"},
+    {RowId::Player3, "PLAYER 3"},
+    {RowId::Player4, "PLAYER 4"},
+    {RowId::Heading, "TEXTURES"},
+    {RowId::TextureReplacement, "TEXTURE REPLACEMENT"},
+    {RowId::TextureDumping, "TEXTURE DUMPING"},
+    {RowId::DumpFormat, "DUMP FORMAT"},
+};
+
+// Values
+
+template <size_t N>
+int NearestIndex(const uint32_t (&values)[N], uint32_t value) {
+    int best = 0;
+    uint32_t best_d = UINT32_MAX;
+    for (int i = 0; i < int(N); i++) {
+        uint32_t d = values[i] > value ? values[i] - value : value - values[i];
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+template <size_t N>
+void StepTable(const uint32_t (&values)[N], uint32_t& value, int step) {
+    value = values[Wrap(NearestIndex(values, value), step, int(N))];
+}
+
+// a value missing from the list steps from the first
+template <class T>
+void StepList(const std::vector<T>& list, T& value, int step) {
+    auto at = std::find(list.begin(), list.end(), value);
+    int index = at == list.end() ? 0 : int(at - list.begin());
+    value = list[size_t(Wrap(index, step, int(list.size())))];
+}
+
+bool SameMode(const Mode& a, const Mode& b) { return a.width == b.width && a.height == b.height; }
+
+std::string ModeText(const Mode& m) { return std::to_string(m.width) + "x" + std::to_string(m.height); }
+
+// the display rows' settings, which wait for Apply on the panel
+struct DisplayChoice {
+    std::string monitor;
+    DisplayMode mode;
+    uint32_t width;
+    uint32_t height;
+    bool operator==(const DisplayChoice&) const = default;
+};
+
+DisplayChoice CurrentDisplay() {
+    const Settings& s = Get();
+    return {s.monitor, s.display_mode, s.width, s.height};
+}
+
+// where the monitor is in the list, or the primary if it's unplugged
+size_t MonitorIndex(const std::vector<Monitor>& list, const std::string& monitor) {
+    size_t primary = 0;
+    for (size_t i = 0; i < list.size(); i++) {
+        if (list[i].device == monitor) return i;
+        if (list[i].primary) primary = i;
+    }
+    return primary;
+}
+
+Monitor ChosenMonitor(const DisplayChoice& d) {
+    std::vector<Monitor> list = Monitors();
+    return list[MonitorIndex(list, d.monitor)];
+}
+
+void StepMonitor(DisplayChoice& d, int step) {
+    std::vector<Monitor> list = Monitors();
+    if (list.size() < 2) return;
+    int index = Wrap(int(MonitorIndex(list, d.monitor)), step, int(list.size()));
+    const Monitor& next = list[size_t(index)];
+    d.monitor = next.primary ? "" : next.device;
+    // the old resolution may not exist there
+    d.width = 0;
+    d.height = 0;
+}
+
+std::string MonitorText(const Monitor& m) {
+    std::string text = std::to_string(m.number) + ": " + ModeText(m.desktop);
+    return m.primary ? text + " (PRIMARY)" : text;
+}
+
+// smallest first so Left steps down
+std::vector<Mode> ReadModes(const std::wstring& monitor) {
+    std::vector<Mode> modes;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsW(monitor.c_str(), i, &dm); i++) {
+        if (dm.dmBitsPerPel < 32 || dm.dmPelsWidth < 640) continue;
+        Mode m{dm.dmPelsWidth, dm.dmPelsHeight};
+        auto same = [&](const Mode& o) { return SameMode(o, m); };
+        if (std::none_of(modes.begin(), modes.end(), same)) modes.push_back(m);
+    }
+    std::sort(modes.begin(), modes.end(), [](const Mode& a, const Mode& b) {
+        return a.width != b.width ? a.width < b.width : a.height < b.height;
+    });
+    return modes;
+}
+
+const std::vector<Mode>& Modes(const std::string& monitor) {
+    static std::map<std::string, std::vector<Mode>> cache;
+    auto [it, fresh] = cache.try_emplace(monitor);
+    if (fresh) it->second = ReadModes(std::wstring(monitor.begin(), monitor.end()));
+    return it->second;
+}
+
+Mode ShownMode(const DisplayChoice& d) {
+    return d.width && d.height ? Mode{d.width, d.height} : ChosenMonitor(d).desktop;
+}
+
+void StepResolution(DisplayChoice& d, int step) {
+    Monitor monitor = ChosenMonitor(d);
+    const std::vector<Mode>& modes = Modes(monitor.device);
+    if (modes.empty()) return;
+    Mode now = ShownMode(d);
+    int index = 0;
+    for (size_t i = 0; i < modes.size(); i++) {
+        if (SameMode(modes[i], now)) index = int(i);
+    }
+    Mode m = modes[size_t(Wrap(index, step, int(modes.size())))];
+    // the desktop's own mode is kept as 0, which follows the desktop
+    bool native = SameMode(m, monitor.desktop);
+    d.width = native ? 0 : m.width;
+    d.height = native ? 0 : m.height;
+}
+
+std::string DisplayText(RowId id, const DisplayChoice& d) {
+    if (id == RowId::Monitor) return MonitorText(ChosenMonitor(d));
+    if (id == RowId::DisplayMode) return kDisplayModeNames[std::min(uint32_t(d.mode), 2u)];
+    return ModeText(ShownMode(d));
+}
+
+// the setting an ON / OFF row flips, nullptr for any other row
+bool* ToggleFlag(Settings& s, RowId id) {
+    switch (id) {
+        case RowId::Vsync: return &s.vsync;
+        case RowId::HdrOutput: return &s.hdr_output;
+        case RowId::PauseOnFocusLoss: return &s.pause_on_focus_loss;
+        case RowId::PushToTalk: return &s.push_to_talk;
+        case RowId::TextureReplacement: return &s.custom_textures;
+        case RowId::TextureDumping: return &s.dump_textures;
+        default: return nullptr;
+    }
+}
+
+bool RendererChoice() {
+    return std::count_if(std::begin(kRenderers), std::end(kRenderers), gpu::Supported) > 1;
+}
+
+int RendererIndex(const Settings& s) {
+    auto at = std::find(std::begin(kRenderers), std::end(kRenderers), s.renderer);
+    return int(at - std::begin(kRenderers));
+}
+
+void StepRenderer(Settings& s, int step) {
+    int i = RendererIndex(s);
+    do {
+        i = Wrap(i, step, int(std::size(kRenderers)));
+    } while (!gpu::Supported(kRenderers[i]));
+    s.renderer = kRenderers[i];
+}
+
+void StepLanguage(Settings& s, int step) {
+    std::vector<uint32_t> list = Languages();
+    list.insert(list.begin(), 0);  // automatic
+    StepList(list, s.language, step);
+}
+
+void StepMicrophone(Settings& s, int step) {
+    std::vector<std::string> list = xam::Microphones();
+    list.insert(list.begin(), "");  // the system default
+    StepList(list, s.microphone, step);
+}
+
+int PlayerOf(RowId id) { return int(id) - int(RowId::Player1); }
+
+// the player who had the controller gets this one's old one
+void StepPlayer(Settings& s, int player, int step) {
+    int old = s.players[player].pad;
+    int pad = Wrap(old, step, kPorts);
+    for (Port& p : s.players) {
+        if (p.pad == pad) p.pad = old;
+    }
+    s.players[player].pad = pad;
+}
+
+void Step(RowId id, int step, Settings& s) {
+    if (bool* flag = ToggleFlag(s, id)) {
+        *flag = !*flag;
+        return;
+    }
+    switch (id) {
+        case RowId::RenderResolution:
+            s.render_percent = uint32_t(StepRange(int(s.render_percent), kRenderMin, kRenderMax, kRenderStep, step));
+            break;
+        case RowId::ColourBlind: s.colour_blind = uint32_t(Wrap(int(s.colour_blind), step, 4)); break;
+        case RowId::MaxFps: StepTable(kFpsCaps, s.fps_cap, step); break;
+        case RowId::Aniso: StepTable(kAnisoValues, s.aniso, step); break;
+        case RowId::Renderer: StepRenderer(s, step); break;
+        case RowId::Language: StepLanguage(s, step); break;
+        case RowId::Microphone: StepMicrophone(s, step); break;
+        case RowId::Player1:
+        case RowId::Player2:
+        case RowId::Player3:
+        case RowId::Player4: StepPlayer(s, PlayerOf(id), step); break;
+        case RowId::AudioOutput:
+            StepTable(kAudioOutputs, s.audio_output, step);
+            audio::SetOutputMode(s.audio_output);
+            break;
+        case RowId::DumpFormat: s.texture_dump_format = uint32_t(Wrap(int(s.texture_dump_format), step, 2)); break;
+        default: break;
+    }
+}
+
+std::string FpsCapText(uint32_t cap) {
+    if (cap == kFpsCapRefresh && TitleRate()) return "GAME RATE (" + std::to_string(TitleRate()) + ")";
+    if (cap == kFpsCapRefresh) return "REFRESH RATE";
+    return cap ? std::to_string(cap) : "UNLIMITED";
+}
+
+std::string RenderText(const Settings& s) {
+    Mode out = ShownMode(CurrentDisplay());
+    Mode render{out.width * s.render_percent / 100, out.height * s.render_percent / 100};
+    return std::to_string(s.render_percent) + "% (" + ModeText(render) + ")";
+}
+
+// the game reads its language once, at boot
+std::string LanguageText(uint32_t language) {
+    std::string name = kLanguageNames[std::min(language, uint32_t(kRussian))];
+    return ResolveLanguage(language) == BootLanguage() ? name : name + " (RESTART)";
+}
+
+std::string PlayerText(const Port& p) {
+    if (p.pad < 0) return "NOT CONNECTED";
+    std::string name = "CONTROLLER " + std::to_string(p.pad + 1);
+    return input::PadConnected(p.pad) ? name : name + " (UNPLUGGED)";
+}
+
+std::string Text(RowId id, Settings& s) {
+    if (id == RowId::HdrOutput && !gpu::HdrOn()) return "NOT SUPPORTED";
+    if (bool* flag = ToggleFlag(s, id)) return *flag ? "ON" : "OFF";
+    switch (id) {
+        case RowId::RenderResolution: return RenderText(s);
+        case RowId::ColourBlind: return kColourBlindNames[std::min(s.colour_blind, 3u)];
+        case RowId::MaxFps: return FpsCapText(kFpsCaps[NearestIndex(kFpsCaps, s.fps_cap)]);
+        case RowId::Aniso: return kAnisoNames[NearestIndex(kAnisoValues, s.aniso)];
+        case RowId::Renderer: return kRendererNames[RendererIndex(s)];
+        case RowId::Language: return LanguageText(s.language);
+        case RowId::Microphone: return s.microphone.empty() ? "SYSTEM DEFAULT" : s.microphone;
+        case RowId::Player1:
+        case RowId::Player2:
+        case RowId::Player3:
+        case RowId::Player4: return PlayerText(s.players[PlayerOf(id)]);
+        case RowId::AudioOutput: return kAudioOutputNames[NearestIndex(kAudioOutputs, s.audio_output)];
+        case RowId::DumpFormat: return kDumpFormatNames[std::min(s.texture_dump_format, 1u)];
+        default: return "";
+    }
+}
+
+// Changes
+
+// held until Apply, dropped on close
+std::atomic<bool> g_display_held{false};
+DisplayChoice g_held;
+
+bool DisplayRow(RowId id) { return id == RowId::Monitor || id == RowId::DisplayMode || id == RowId::Resolution; }
+
+void HoldDisplay(RowId id, int step) {
+    if (!g_display_held) g_held = CurrentDisplay();
+    if (id == RowId::Monitor) StepMonitor(g_held, step);
+    else if (id == RowId::DisplayMode) g_held.mode = DisplayMode(Wrap(int(g_held.mode), step, 3));
+    else StepResolution(g_held, step);
+    g_display_held = !(g_held == CurrentDisplay());
+}
+
+void ApplyHeld() {
+    Settings& s = Get();
+    s.monitor = g_held.monitor;
+    s.display_mode = g_held.mode;
+    s.width = g_held.width;
+    s.height = g_held.height;
+    g_display_held = false;
+    ApplyDisplay();
+    Save();
+}
+
+void ChangeRow(RowId id, int step) {
+    if (DisplayRow(id)) {
+        HoldDisplay(id, step);
+        return;
+    }
+    Step(id, step, Get());
+    Save();
+}
+
+void RestoreDefaults() {
+    Settings fresh;
+    // no row on the panel
+    fresh.join_ip = Get().join_ip;
+    fresh.async_shaders = Get().async_shaders;
+    Get() = fresh;
+    audio::SetOutputMode(Get().audio_output);
+    g_display_held = false;
+    ApplyDisplay();
+    Save();
+}
+
+// shown dimmed and left as it is
+bool Greyed(RowId id) {
+    if (id == RowId::Renderer) return !RendererChoice();
+    if (id == RowId::HdrOutput) return !gpu::HdrOn();
+    return id == RowId::DumpFormat && !Get().dump_textures;
+}
+
+bool Hidden(RowId id) {
+    if (id == RowId::ColourBlind) return kGame.frame_colour != nullptr;
+    if (id == RowId::Language) return Languages().size() < 2;
+    return (id == RowId::Microphone || id == RowId::PushToTalk) && !kGame.talk_key;
+}
+
+// Drawing
+
+constexpr float kValueEms = 16.0f;  // the value column's width
+
+// the last item's background when it is the focused row
+bool FillFocused() {
+    if (!ImGui::IsItemFocused()) return false;
+    ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                                              ImGui::GetColorU32(ImGuiCol_Header));
+    return true;
+}
+
+// the focused row's arrow keys and dpad, as a step
+int FocusedStep() {
+    bool left = ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft);
+    bool right = ImGui::IsKeyPressed(ImGuiKey_RightArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight);
+    return int(right) - int(left);
+}
+
+// the value centred between its arrows; a click on one is a step
+int ValueBlock(const RowBox& box, const char* value) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    int step = 0;
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav | ImGuiItemFlags_ButtonRepeat, true);  // held arrows keep stepping
+    float block_x = box.row_x + box.row_w - box.block_w;
+    ImGui::SetCursorPos(ImVec2(block_x, box.row_y));
+    if (ImGui::ArrowButton("##dec", ImGuiDir_Left)) step = -1;
+    float value_x = block_x + box.row_h + style.ItemSpacing.x;
+    float pad = (box.value_w - ImGui::CalcTextSize(value).x) * 0.5f;
+    ImGui::SetCursorPos(ImVec2(value_x, box.row_y));
+    // a microphone's name can be wider than the column
+    ImVec2 from = ImGui::GetCursorScreenPos();
+    ImGui::PushClipRect(from, ImVec2(from.x + box.value_w, from.y + box.row_h), true);
+    ImGui::SetCursorPos(ImVec2(value_x + std::max(pad, 0.0f), box.row_y));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(value);
+    ImGui::PopClipRect();
+    ImGui::SetCursorPos(ImVec2(value_x + box.value_w + style.ItemSpacing.x, box.row_y));
+    if (ImGui::ArrowButton("##inc", ImGuiDir_Right)) step = 1;
+    ImGui::PopItemFlag();
+    return step;
+}
+
+void DrawRows() {
+    for (const Row& r : kRows) {
+        if (Hidden(r.id)) continue;
+        if (r.id == RowId::Heading) {
+            Section(r.label);
+            continue;
+        }
+        bool held = g_display_held && DisplayRow(r.id);
+        std::string value = DisplayRow(r.id) ? DisplayText(r.id, held ? g_held : CurrentDisplay()) : Text(r.id, Get());
+        bool greyed = Greyed(r.id);
+        ImGui::BeginDisabled(greyed);
+        int step = OptionRow(r.label, value.c_str());
+        ImGui::EndDisabled();
+        if (step && !greyed) ChangeRow(r.id, step);
+    }
+}
+
+// Pages, the settings first and then the game's tabs
+
+int g_page = 0;
+
+int PageCount() { return int(g_tabs.size()) + 1; }
+
+const Tab* GameTab() { return g_page ? &g_tabs[size_t(g_page - 1)] : nullptr; }
+
+// one tab a page, as wide as they share the line; LB / RB step them
+void DrawTabs() {
+    int count = PageCount();
+    int step = ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) - ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false);
+    if (step) g_page = Wrap(g_page, step, count);
+    ImGui::PushStyleColor(ImGuiCol_Tab, g_colors.tab);
+    ImGui::PushStyleColor(ImGuiCol_TabHovered, g_colors.tab_hovered);
+    ImGui::PushStyleColor(ImGuiCol_TabSelected, g_colors.selected);
+    ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline, g_colors.border);
+    ImGui::PushStyleVar(ImGuiStyleVar_TabRounding, 0.0f);
+    if (ImGui::BeginTabBar("##pages")) {
+        float gaps = ImGui::GetStyle().ItemInnerSpacing.x * float(count - 1);
+        float w = (ImGui::GetContentRegionAvail().x - gaps) / float(count);
+        for (int i = 0; i < count; i++) {
+            ImGui::SetNextItemWidth(w);
+            ImGui::PushStyleColor(ImGuiCol_Text, i == g_page ? g_colors.heading : g_colors.text);
+            const char* title = i ? g_tabs[size_t(i - 1)].title : "RECOMP SETTINGS";
+            if (ImGui::BeginTabItem(title, nullptr, step && i == g_page ? ImGuiTabItemFlags_SetSelected : 0)) {
+                if (!step) g_page = i;
+                ImGui::EndTabItem();
+            }
+            ImGui::PopStyleColor();
+        }
+        ImGui::EndTabBar();
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(4);
+}
+
+void RestorePage() {
+    if (const Tab* tab = GameTab()) tab->restore();
+    else RestoreDefaults();
+}
+
+// Back, Defaults and Apply on the right
+void DrawButtons() {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(g_hint);
+    ImGui::SameLine();
+    const Tab* tab = GameTab();
+    bool settings = !tab || tab->restore;
+    int count = settings ? 3 : 1;
+    float bw = ImGui::GetFontSize() * 8;
+    float gaps = ImGui::GetStyle().ItemSpacing.x * float(count - 1);
+    float pad = ImGui::GetContentRegionAvail().x - bw * float(count) - gaps;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(pad, 0.0f));
+    if (ImGui::Button("Back", ImVec2(bw, 0))) Toggle();
+    if (!settings) return;
+    ImGui::SameLine();
+    if (ImGui::Button("Defaults", ImVec2(bw, 0))) RestorePage();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!g_display_held);
+    if (ImGui::Button("Apply", ImVec2(bw, 0))) ApplyHeld();
+    ImGui::EndDisabled();
+}
+
+int PushColors() {
+    const Colors& c = g_colors;
+    const std::pair<ImGuiCol, ImVec4> colors[] = {
+        {ImGuiCol_WindowBg, c.background}, {ImGuiCol_Border, c.border}, {ImGuiCol_Text, c.text},
+        {ImGuiCol_Header, c.selected}, {ImGuiCol_HeaderHovered, c.selected}, {ImGuiCol_HeaderActive, c.selected},
+        {ImGuiCol_Button, c.button}, {ImGuiCol_ButtonHovered, c.button_hovered},
+        {ImGuiCol_ButtonActive, c.button_hovered}, {ImGuiCol_FrameBg, c.tab}, {ImGuiCol_FrameBgHovered, c.tab_hovered},
+        {ImGuiCol_FrameBgActive, c.selected}, {ImGuiCol_ScrollbarGrab, c.selected},
+        {ImGuiCol_ScrollbarGrabHovered, c.button_hovered}, {ImGuiCol_ScrollbarGrabActive, c.border},
+        {ImGuiCol_Separator, c.line}, {ImGuiCol_NavHighlight, c.border}, {ImGuiCol_TextSelectedBg, c.button_hovered},
+    };
+    for (const auto& [slot, color] : colors) ImGui::PushStyleColor(slot, color);
+    return int(std::size(colors));
+}
+
+void DrawTitle(const char* title) {
+    float pad = (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(title).x) * 0.5f;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(pad, 0.0f));
+    ImGui::TextUnformatted(title);
+}
+
+void DrawPanel() {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    float em = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(em * 50, em * 32), ImGuiCond_Always);
+    int colors = PushColors();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.6f, em * 1.2f));
+    constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar;
+    if (ImGui::Begin("##settings", nullptr, kFlags)) {
+        DrawTitle("SETTINGS");
+        DrawTabs();
+        float footer = ImGui::GetFrameHeightWithSpacing() + em;
+        ImGui::BeginChild("##rows", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened);
+        g_hint = "";
+        if (const Tab* tab = GameTab()) tab->draw();
+        else DrawRows();
+        ImGui::EndChild();
+        ImGui::Separator();
+        DrawButtons();
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(4);
+    ImGui::PopStyleColor(colors);
+}
+
+}  // namespace
+
+void SetColors(const Colors& colors) { g_colors = colors; }
+
+const Colors& GetColors() { return g_colors; }
+
+void AddTab(const Tab& tab) { g_tabs.push_back(tab); }
+
+void SetHint(const char* text) { g_hint = text; }
+
+int Wrap(int index, int step, int count) {
+    index = (index + step) % count;
+    return index < 0 ? index + count : index;
+}
+
+int StepRange(int value, int lo, int hi, int inc, int step) {
+    int count = (hi - lo) / inc + 1;
+    return lo + inc * Wrap((std::clamp(value, lo, hi) - lo) / inc, step, count);
+}
+
+RowBox MeasureRow() {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    RowBox box;
+    box.row_w = ImGui::GetContentRegionAvail().x;
+    box.row_h = ImGui::GetFrameHeight();
+    box.value_w = ImGui::GetFontSize() * kValueEms;
+    box.block_w = box.row_h * 2 + box.value_w + style.ItemSpacing.x * 2;
+    box.row_x = ImGui::GetCursorPosX();
+    box.row_y = ImGui::GetCursorPosY();
+    return box;
+}
+
+void RowLabel(const RowBox& box, const char* label) {
+    ImGui::SetCursorPos(ImVec2(box.row_x + ImGui::GetStyle().ItemInnerSpacing.x, box.row_y));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+}
+
+void EndRow(const RowBox& box) {
+    ImGui::SetCursorPos(ImVec2(box.row_x, box.row_y));
+    ImGui::Dummy(ImVec2(box.row_w, box.row_h));
+}
+
+void Section(const char* title) {
+    float em = ImGui::GetFontSize();
+    ImGui::Dummy(ImVec2(0, em * 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_Text, g_colors.heading);
+    ImGui::TextUnformatted(title);
+    ImGui::PopStyleColor();
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, em * 0.2f));
+}
+
+int OptionRow(const char* label, const char* value) {
+    RowBox box = MeasureRow();
+    ImGui::PushID(label);
+    int step = 0;
+    ImGui::Selectable("##row", false, ImGuiSelectableFlags_AllowOverlap, ImVec2(box.row_w, box.row_h));
+    if (FillFocused()) step = FocusedStep();
+    RowLabel(box, label);
+    if (int clicked = ValueBlock(box, value)) step = clicked;
+    ImGui::PopID();
+    EndRow(box);
+    return step;
+}
+
+bool ButtonRow(const char* label) {
+    RowBox box = MeasureRow();
+    ImGui::PushID(label);
+    bool picked = ImGui::Selectable("##row", false, ImGuiSelectableFlags_None, ImVec2(box.row_w, box.row_h));
+    FillFocused();
+    RowLabel(box, label);
+    ImGui::PopID();
+    EndRow(box);
+    return picked;
+}
+
+bool IsOpen() { return g_open.load(std::memory_order_relaxed); }
+
+void Toggle() {
+    g_open.store(!IsOpen(), std::memory_order_relaxed);
+    g_display_held = false;
+}
+
+void Draw(double) {
+    ImGuiIO& io = ImGui::GetIO();
+    // the cursor is ImGui's only over the panel
+    if (IsOpen()) io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    else io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    io.KeyRepeatRate = 0.1f;  // ten steps a second, ImGui's twenty is too fast
+    io.FontGlobalScale = std::max(1.0f, io.DisplaySize.y / 720.0f);
+    if (!IsOpen()) return;
+    DrawPanel();
+}
+
+// F10 is a system key: keep Windows' menu handling away
+bool Message(void*, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
+    if (msg == WM_SYSKEYUP && wp == VK_F10) {
+        *result = 0;
+        return true;
+    }
+    bool pressed = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !(lp & (1 << 30));  // bit 30: a held key's repeat
+    if (!pressed || (wp != VK_F10 && !(wp == VK_ESCAPE && IsOpen()))) return false;
+    Toggle();
+    *result = 0;
+    return true;
+}
+
+void Pad(int, input::Pad& pad) {
+    if (IsOpen()) pad = input::Pad{.connected = pad.connected};
+}
+
+}  // namespace app::panel

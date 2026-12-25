@@ -5,7 +5,6 @@
 
 #include "core/log.h"
 
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -13,25 +12,15 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 namespace audio {
 
 namespace {
 
-#ifdef _WIN32
 const std::string kAvcodec = "avcodec-" + std::to_string(LIBAVCODEC_VERSION_MAJOR) + ".dll";
 const std::string kAvutil = "avutil-" + std::to_string(LIBAVUTIL_VERSION_MAJOR) + ".dll";
 void* OpenLibrary(const std::string& name) { return LoadLibraryA(name.c_str()); }
 void* Symbol(void* lib, const char* name) { return reinterpret_cast<void*>(GetProcAddress(HMODULE(lib), name)); }
-#else
-const std::string kAvcodec = "libavcodec.so." + std::to_string(LIBAVCODEC_VERSION_MAJOR);
-const std::string kAvutil = "libavutil.so." + std::to_string(LIBAVUTIL_VERSION_MAJOR);
-void* OpenLibrary(const std::string& name) { return dlopen(name.c_str(), RTLD_NOW); }
-void* Symbol(void* lib, const char* name) { return dlsym(lib, name); }
-#endif
 
 #define AV_LOAD(lib, f) ok = (f = reinterpret_cast<decltype(f)>(Symbol(lib, #f))) && ok
 
@@ -49,12 +38,15 @@ bool Av::Load() {
     AV_LOAD(codec, avcodec_send_packet);
     AV_LOAD(codec, avcodec_receive_frame);
     AV_LOAD(codec, avcodec_flush_buffers);
+    AV_LOAD(codec, avcodec_default_get_buffer2);
     AV_LOAD(codec, av_packet_alloc);
     AV_LOAD(codec, av_packet_free);
     AV_LOAD(codec, av_new_packet);
     AV_LOAD(codec, av_packet_unref);
     AV_LOAD(util, av_frame_alloc);
     AV_LOAD(util, av_frame_free);
+    AV_LOAD(util, av_frame_ref);
+    AV_LOAD(util, av_frame_unref);
     AV_LOAD(util, av_channel_layout_default);
     AV_LOAD(util, av_mallocz);
     return ok;

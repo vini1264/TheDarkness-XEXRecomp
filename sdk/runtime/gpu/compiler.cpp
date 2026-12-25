@@ -22,6 +22,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "app/app.h"
@@ -37,6 +38,8 @@ using Microsoft::WRL::ComPtr;
 constexpr uint64_t kCacheVersion = 2;
 constexpr uint64_t kCheckSeed = 0x5EC0D0C4EC4ull;  // second hash, so a key collision is a miss
 constexpr uint32_t kShaderMagic[kShaderTargets] = {0x4C495844, 0x43425844, 0x56525053};
+// raise one when its compiled code changes for the same HLSL
+constexpr uint32_t kFileVersions[kShaderTargets] = {kCacheVersion, kCacheVersion, kCacheVersion + 1};
 const wchar_t* const kShaderFiles[kShaderTargets] = {L"shaders.bin", L"shaders_dxbc.bin", L"shaders_spirv.bin"};
 constexpr uint64_t kMaxShaderFile = 2ull << 30;  // started over past this
 
@@ -143,6 +146,37 @@ bool Compile(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_
     return true;
 }
 
+// SPIR-V words and enumerants
+constexpr size_t kSpirvHeaderWords = 5;
+constexpr uint32_t kOpDecorate = 71;
+constexpr uint32_t kFlat = 14;
+constexpr uint32_t kPerVertex = 5285;
+
+// DXC also marks these Flat, which crashes RADV
+void DropPerVertexFlat(std::vector<uint8_t>& spirv) {
+    std::vector<uint32_t> words(spirv.size() / sizeof(uint32_t));
+    std::memcpy(words.data(), spirv.data(), spirv.size());
+    auto decorates = [&](size_t at, uint32_t decoration) {
+        return (words[at] & 0xFFFF) == kOpDecorate && words[at + 2] == decoration;
+    };
+
+    std::unordered_set<uint32_t> per_vertex;
+    for (size_t at = kSpirvHeaderWords; at < words.size(); at += words[at] >> 16) {
+        if (decorates(at, kPerVertex)) per_vertex.insert(words[at + 1]);
+    }
+    if (per_vertex.empty()) return;
+
+    std::vector<uint32_t> kept(words.begin(), words.begin() + kSpirvHeaderWords);
+    size_t next = 0;
+    for (size_t at = kSpirvHeaderWords; at < words.size(); at = next) {
+        next = at + (words[at] >> 16);
+        if (decorates(at, kFlat) && per_vertex.contains(words[at + 1])) continue;
+        kept.insert(kept.end(), words.begin() + at, words.begin() + next);
+    }
+    spirv.resize(kept.size() * sizeof(uint32_t));
+    std::memcpy(spirv.data(), kept.data(), spirv.size());
+}
+
 // SPIR-V 1.3, D3D cbuffer layout
 bool CompileSpirv(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& spirv) {
     IDxcCompiler3* compiler = ThreadCompiler();
@@ -174,6 +208,7 @@ bool CompileSpirv(const std::string& hlsl, const wchar_t* profile, std::vector<u
     if (!obj) return false;
     auto* p = static_cast<const uint8_t*>(obj->GetBufferPointer());
     spirv.assign(p, p + obj->GetBufferSize());
+    DropPerVertexFlat(spirv);
     return true;
 }
 
@@ -218,7 +253,7 @@ void Append(HANDLE h, const void* p, size_t n) {
 }
 
 size_t Index(Shaders& s) {
-    FileHeader want{kShaderMagic[size_t(s.target)], uint32_t(kCacheVersion)};
+    FileHeader want{kShaderMagic[size_t(s.target)], kFileVersions[size_t(s.target)]};
     if (s.data.size() < sizeof(want) || std::memcmp(s.data.data(), &want, sizeof(want)) != 0) return 0;
     size_t good = sizeof(want);
     while (s.data.size() - good >= sizeof(Record)) {
@@ -253,7 +288,7 @@ void Open(Shaders& s) {
     }
     if (!good) {
         s.index.clear();
-        FileHeader fh{kShaderMagic[size_t(s.target)], uint32_t(kCacheVersion)};
+        FileHeader fh{kShaderMagic[size_t(s.target)], kFileVersions[size_t(s.target)]};
         Append(s.file, &fh, sizeof(fh));
     }
     LOGR("shader cache %ls: %zu shaders, %.1f MB", kShaderFiles[size_t(s.target)], s.index.size(), good / 1048576.0);
@@ -304,6 +339,9 @@ bool HasWork(const Pool& p, Builder kind) {
     return !p.first.empty() || ((kind != Builder::Pipelines || Raised(p)) && !p.jobs.empty());
 }
 
+// with few threads a low priority never gets a turn
+bool FewThreads() { return std::thread::hardware_concurrency() <= 4; }
+
 void Run(Builder kind) {
     SetThreadDescription(GetCurrentThread(), kind == Builder::Pipelines ? L"pipeline build" : L"shader build");
     Pool& p = P();
@@ -315,8 +353,8 @@ void Run(Builder kind) {
             p.wake.wait(lock, [&] { return HasWork(p, kind); });
             job = Take(p);
         }
-        // builds only use what the game leaves
-        int want = Raised(p) ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL;
+        // below the game's threads unless it waits on the builds
+        int want = Raised(p) || FewThreads() ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL;
         if (want != priority) SetThreadPriority(GetCurrentThread(), want);
         priority = want;
         job();

@@ -110,7 +110,7 @@ void WmaDecoder::Impl::Append(std::vector<int16_t>& pcm) const {
     for (int i = 0; i < frame->nb_samples; i++) {
         for (uint32_t c = 0; c < channels; c++) {
             const float* plane = reinterpret_cast<const float*>(frame->extended_data[std::min(int(c), planes - 1)]);
-            pcm[at++] = int16_t(std::clamp(plane[i], -1.0f, 1.0f) * 32767.0f);
+            pcm[at++] = ToInt16(plane[i]);
         }
     }
 }

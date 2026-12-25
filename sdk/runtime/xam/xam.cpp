@@ -1,11 +1,21 @@
 #include "xam/xam.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <set>
+#include <thread>
 
 #include "app/app.h"
 
@@ -13,17 +23,27 @@ namespace xam {
 
 using namespace kernel;
 
+namespace {
+
+// XOVERLAPPED
+constexpr uint32_t kResult = 0x0;
+constexpr uint32_t kLength = 0x4;
+constexpr uint32_t kEvent = 0xC;
+constexpr uint32_t kRoutine = 0x10;
+constexpr uint32_t kRoutineContext = 0x14;
+constexpr uint32_t kExtendedError = 0x18;
+
+}  // namespace
+
 uint32_t Complete(uint32_t overlapped, uint32_t result, uint32_t length) {
-    constexpr uint32_t kResult = 0x0;
-    constexpr uint32_t kLength = 0x4;
-    constexpr uint32_t kEvent = 0xC;
-    constexpr uint32_t kRoutine = 0x10;
-    constexpr uint32_t kRoutineContext = 0x14;
-    constexpr uint32_t kExtendedError = 0x18;
+    return Complete(overlapped, result, length, result);
+}
+
+uint32_t Complete(uint32_t overlapped, uint32_t result, uint32_t length, uint32_t extended_error) {
     if (!overlapped) return result;
-    W32(overlapped + kResult, result);
     W32(overlapped + kLength, length);
-    W32(overlapped + kExtendedError, result);
+    W32(overlapped + kExtendedError, extended_error);
+    AtomicStore32(overlapped + kResult, result);  // last, another thread may poll it
     if (ObjectRef e = FromHandle(R32(overlapped + kEvent))) SetEvent(*e);
     if (uint32_t routine = R32(overlapped + kRoutine))
         QueueApc(*Current(), routine, result, length, R32(overlapped + kRoutineContext));
@@ -162,6 +182,26 @@ XAM_EXPORT(0x1F7, XMsgStartIORequest) {
 
 XAM_EXPORT(0x1F8, XMsgCancelIORequest) { return kErrorSuccess; }
 
+// (overlapped, result, extended error, length)
+XAM_EXPORT(0x1F5, XMsgCompleteIORequest) {
+    Complete(a[0], a[1], a[3], a[2]);
+    RunApcs(*Current());  // the task ends before it would wait
+    return kErrorSuccess;
+}
+
+// (overlapped, length out, wait)
+XAM_EXPORT(0x1FB, XamGetOverlappedResult) {
+    uint32_t overlapped = a[0];
+    ObjectRef event = FromHandle(R32(overlapped + xam::kEvent));
+    while (R32(overlapped + xam::kResult) == kErrorIoPending) {
+        if (!a[2]) return kErrorIoIncomplete;
+        if (event) Wait({event}, false, INT64_MAX, false);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (a[1]) W32(a[1], R32(overlapped + xam::kLength));
+    return R32(overlapped + xam::kResult);
+}
+
 XAM_EXPORT(0x1FC, XMsgStartIORequestEx) {
     uint32_t result = kErrorSuccess;
     if (MusicMessage(a[1], a[3], result)) return Complete(a[2], result);
@@ -170,6 +210,36 @@ XAM_EXPORT(0x1FC, XMsgStartIORequestEx) {
     return Complete(a[2], kErrorSuccess);
 }
 
+// tasks, each on its own thread
+
+// (routine, context, attributes, handle out)
+XAM_EXPORT(0x1AF, XamTaskSchedule) {
+    ThreadStart start;
+    start.stack_size = LoadedImage().stack_size;
+    start.start_routine = a[0];
+    start.start_context = a[1];
+    ThreadRef t = CreateThread(start);
+    if (a[3]) W32(a[3], NewHandle(t));
+    StartThread(t);
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x1B1, XamTaskCloseHandle) { return CloseHandle(a[0]) ? uint32_t(kErrorSuccess) : uint32_t(kInvalidHandle); }
+
+// the system never asks a task to stop
+XAM_EXPORT(0x1B3, XamTaskShouldExit) { return 0; }
+
+
+// (mode): when downloads may run beside the title, there are none
+XAM_EXPORT(0x9C4, XamBackgroundDownloadSetMode) { return kErrorSuccess; }
+
+XAM_EXPORT(0x497, XamIsNuiUIActive) { return 0; }
+
+// (index, text, flags): the title's entry in the guide
+XAM_EXPORT(0x1D8, XamCustomSetAction) { return kErrorSuccess; }
+
+// (user out, index out, XUID out): whether one was picked
+XAM_EXPORT(0x1D9, XamCustomGetLastActionPress) { return 0; }
 
 XAM_EXPORT(0x280, XamGetExecutionId) {
     constexpr uint32_t kExecutionInfo = 0x00040006;
@@ -200,6 +270,14 @@ XAM_EXPORT(0x3D1, XGetVideoMode) {
     W32(m + 0x14, bits);
     W32(m + 0x18, kNtsc);
     return 0;
+}
+
+XAM_EXPORT(0x1A1, XamResetInactivity) { return kErrorSuccess; }
+
+// (type, enabled): the display turning off here
+XAM_EXPORT(0x1A0, XamEnableInactivityProcessing) {
+    SetThreadExecutionState(a[1] ? ES_CONTINUOUS : ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+    return kErrorSuccess;
 }
 
 // launch data survives image switches
@@ -306,7 +384,42 @@ XAM_EXPORT(0x2C6, XamShowPlayerReviewUI) {
     return kErrorSuccess;
 }
 
+XAM_EXPORT(0x2C7, XamShowMarketplaceUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
 XAM_EXPORT(0x2D5, XamShowGamerCardUIForXUID) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2C0, XamShowMessagesUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2CC, XamShowMessageComposeUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2C5, XamShowAchievementsUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2C8, XamShowPlayersUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2CD, XamShowGameInviteUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2CE, XamShowFriendRequestUI) {
     ShowUi();
     return kErrorSuccess;
 }
@@ -341,14 +454,17 @@ std::string ReadWideText(uint32_t va) {
     return s;
 }
 
-}  // namespace
-
-XAM_EXPORT(0x2DC, XamShowMessageBoxUIEx) {
+uint32_t AnswerMessageBox(const Args& a) {
     LOGR("message box: %s: %s, answered with button %u", ReadWideText(a[1]).c_str(), ReadWideText(a[2]).c_str(), a[5]);
     ShowUi();
     W32(a[7], a[5]);
     return Complete(a[8], kErrorSuccess);
 }
+
+}  // namespace
+
+XAM_EXPORT(0x2CA, XamShowMessageBoxUI) { return AnswerMessageBox(a); }
+XAM_EXPORT(0x2DC, XamShowMessageBoxUIEx) { return AnswerMessageBox(a); }
 
 XAM_EXPORT(0x2D9, XamShowDirtyDiscErrorUI) {
     LOGE("the title reported a disc read error");

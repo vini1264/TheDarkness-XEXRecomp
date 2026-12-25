@@ -1,4 +1,3 @@
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -7,9 +6,6 @@
 #endif
 #include <windows.h>
 #undef CreateSymbolicLink
-#else
-#include <unistd.h>
-#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -28,22 +24,6 @@ namespace {
 
 xex::Image g_image;
 bool g_updated = false;
-
-void BindImportVariables(const xex::Image& img) {
-    size_t missing = 0;
-    for (const xex::ImportLibrary& lib : img.import_libraries) {
-        Library which = LibraryFromName(lib.name.c_str());
-        for (const xex::Import& im : lib.imports) {
-            if (im.function) continue;
-            uint32_t address = ExportAddress(which, im.ordinal);
-            W32(im.record, address);
-            if (address) continue;
-            missing++;
-            LOGR("imports: %s 0x%X has no export for its variable", lib.name.c_str(), im.ordinal);
-        }
-    }
-    LOGR("imports: variables bound, %zu missing", missing);
-}
 
 void LogImage(const xex::Image& img) {
     LOGR("boot: title %08X, base %08X, entry %08X, %zu sections", img.title_id, img.base, img.entry,
@@ -77,6 +57,22 @@ void MountUpdate(const xex::Package& update, const std::string& data_dir) {
 }
 
 }  // namespace
+
+void BindImportVariables(const xex::Image& img) {
+    size_t missing = 0;
+    for (const xex::ImportLibrary& lib : img.import_libraries) {
+        Library which = LibraryFromName(lib.name.c_str());
+        for (const xex::Import& im : lib.imports) {
+            if (im.function) continue;
+            uint32_t address = ExportAddress(which, im.ordinal);
+            W32(im.record, address);
+            if (address) continue;
+            missing++;
+            LOGR("imports: %s 0x%X has no export for its variable", lib.name.c_str(), im.ordinal);
+        }
+    }
+    LOGR("imports: variables bound, %zu missing", missing);
+}
 
 const xex::Image& LoadedImage() { return g_image; }
 
@@ -114,6 +110,7 @@ bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, c
     if (!update.empty()) MountUpdate(package, data_dir);
     g_updated = !update.empty();
     xam::InstallContent(game_dir);
+    xam::ReadLicense(game_dir);
     SetTlsTemplate(img.tls.raw_data, img.tls.raw_size, img.tls.data_size);
 
     ThreadStart start;
@@ -123,11 +120,7 @@ bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, c
     return true;
 }
 
-#ifdef _WIN32
 constexpr char kExeSuffix[] = ".exe";
-#else
-constexpr char kExeSuffix[] = "";
-#endif
 
 std::filesystem::path ExecutablePath(const char* exe) { return app::ExeDir() / (std::string(exe) + kExeSuffix); }
 
@@ -141,15 +134,9 @@ void Relaunch(const char* exe) {
     if (ExecutableExists(exe)) {
         path = ExecutablePath(exe);
     } else {
-#ifdef _WIN32
         wchar_t self[MAX_PATH];
         GetModuleFileNameW(nullptr, self, MAX_PATH);
         path = self;
-#else
-        char self[4096] = {};
-        ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
-        path = std::string(self, n > 0 ? size_t(n) : 0);
-#endif
     }
     g_relaunching = true;
     xam::CloseSockets();

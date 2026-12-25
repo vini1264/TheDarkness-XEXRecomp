@@ -47,6 +47,8 @@ Device_VblankCount = 0x40A4
 Device_Swaps = 0x40B8
 Device_FlipQueue = 0x40BC
 Device_VblankLock = 0x4148
+# the present interval: Reset 82C36FE0 copies the present parameters, this 0x34 into them
+Device_PresentInterval = 0x351C
 # predicated tiling: flags byte and its tiling bit, tile count, tile rects (16 bytes each) and their top left aligned
 # to 32 (8 bytes each); 8240B0C0 sizes to the extent (x then y) while the targets equal those saved at BeginTiling
 # (the first target, then colour 0 to 3 and depth)
@@ -89,9 +91,8 @@ VertexInfo_Elements = 0x24
 XAudio_SourceFloat = 0
 XAudio_SourcePcm8 = 2
 XAudio_SourceXma = 4
-# source voice init: packet done callback and its context (825CB820)
-XAudio_SourceDoneCallback = 0x50
-XAudio_SourceDoneContext = 0x58
+# a packet starts at the place set before it plays (82C9EFC0)
+XAudio_PlaceBeforeStart = 1
 
 # voices as guest objects: vtable slots read from the wrappers, the source part at +0x4C
 XAudio_VoiceSourcePart = 0x4C
@@ -105,6 +106,7 @@ XAudioVoiceSlot_GetVoiceState = 0x30
 XAudioVoiceSlot_Stop = 0x3C
 XAudioVoiceSlot_SetVolume = 0x5C
 XAudioSourceSlot_SubmitPacket = 0x1C
+XAudioSourceSlot_SubmitBuffer = 0x24
 XAudioSourceSlot_Discontinuity = 0x38
 XAudioSourceSlot_GetPacketPosition = 0x3C
 XAudioSourceSlot_SetPacketPosition = 0x40

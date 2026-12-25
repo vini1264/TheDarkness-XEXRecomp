@@ -1,4 +1,4 @@
-// Leaderboards from a local stats file; only the signed-in player is listed
+// Leaderboards from a local file, signed-in player only
 #include <bit>
 #include <cstdio>
 #include <cstring>

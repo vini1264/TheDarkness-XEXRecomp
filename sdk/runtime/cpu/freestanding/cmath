@@ -1,6 +1,7 @@
 #pragma once
-// Math calls forwarded by the executable
+// The same calls the C runtime's <cmath> makes; the executable passes its math functions on to the game code
 
+// as the Windows SDK's corecrt_math.h defines them for clang
 #define INFINITY ((float)(1e+300))
 #define NAN (__builtin_nanf("0"))
 

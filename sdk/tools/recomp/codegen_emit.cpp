@@ -275,6 +275,16 @@ std::string CodeGen::Jump(uint32_t from, uint32_t to) {
     return TailCall(to);
 }
 
+// a module calls through the runtime, not the title's table
+std::string CodeGen::CallPointer(const std::string& target) const {
+    if (module_) return Fmt("ppc_icall(ctx, base, %s)", target.c_str());
+    return Fmt("ppc_call(ctx, base, %s, 0x%Xu, %u)", target.c_str(), code_base_, code_words_);
+}
+
+std::string CodeGen::CallImport(uint32_t slot) const {
+    return Fmt(module_ ? "PPCModuleImports[%u](ctx, base)" : "ppc_import(ctx, base, %u)", slot);
+}
+
 std::string CodeGen::TailCall(uint32_t to) {
     auto f = an_.functions.find(to);
     if (f == an_.functions.end() || f->second.kind == Kind::Import) unknown_calls_ = true;
@@ -282,7 +292,7 @@ std::string CodeGen::TailCall(uint32_t to) {
     if (f == an_.functions.end())
         return Fmt("{ PPC_SPILL; ppc_icall(ctx, base, 0x%Xu); return; }", to);
     if (f->second.kind == Kind::Import)
-        return Fmt("{ PPC_SPILL; ppc_import(ctx, base, %u); return; }", import_slots_.at(to));
+        return Fmt("{ PPC_SPILL; %s; return; }", CallImport(import_slots_.at(to)).c_str());
     return Fmt("{ PPC_SPILL; [[clang::musttail]] return %s(ctx, base); }", Sub(to).c_str());
 }
 
@@ -318,7 +328,7 @@ void CodeGen::EmitCall(const Insn& i, uint32_t target) {
         Line(Fmt("\tPPC_SPILL; ppc_icall(ctx, base, 0x%Xu); PPC_RELOAD;", target));
     } else if (f->second.kind == Kind::Import) {
         unknown_calls_ = true;
-        Line(Fmt("\tPPC_SPILL; ppc_import(ctx, base, %u); PPC_RELOAD;", import_slots_.at(target)));
+        Line(Fmt("\tPPC_SPILL; %s; PPC_RELOAD;", CallImport(import_slots_.at(target)).c_str()));
     } else {
         callees_.push_back(target);
         if (!Exact(target) || sync_.all || !reachable_) {
@@ -388,9 +398,11 @@ bool CodeGen::EmitBranch(const Insn& i) {
             std::string c = BranchCond(i);
             if (i.Link()) {
                 unknown_calls_ = true;
-                Line(Fmt("\tif (%s) { uint32_t t = uint32_t(%s); %s = 0x%Xull; PPC_SPILL; "
-                         "ppc_call(ctx, base, t, 0x%Xu, %u); PPC_RELOAD; }",
-                         c.c_str(), Lr().c_str(), LrW().c_str(), i.addr + 4, code_base_, code_words_));
+                Line(Fmt("\tif (%s) { uint32_t t = uint32_t(%s); %s = 0x%Xull; PPC_SPILL; %s; PPC_RELOAD; }",
+                         c.c_str(), Lr().c_str(), LrW().c_str(), i.addr + 4, CallPointer("t").c_str()));
+            } else if (to_context_) {
+                unknown_calls_ = true;
+                Line(Fmt("\tif (%s) { PPC_SPILL; ppc_resume(ctx, base); return; }", c.c_str()));
             } else {
                 Line(Fmt("\tif (%s) { PPC_SPILL; return; }", c.c_str()));
             }
@@ -400,9 +412,8 @@ bool CodeGen::EmitBranch(const Insn& i) {
             std::string c = BranchCond(i);
             if (!Always(i.Bo()) || i.Link()) unknown_calls_ = true;
             if (i.Link()) {
-                Line(Fmt("\tif (%s) { %s = 0x%Xull; PPC_SPILL; ppc_call(ctx, base, uint32_t(%s), 0x%Xu, %u); "
-                         "PPC_RELOAD; }",
-                         c.c_str(), LrW().c_str(), i.addr + 4, Ctr().c_str(), code_base_, code_words_));
+                Line(Fmt("\tif (%s) { %s = 0x%Xull; PPC_SPILL; %s; PPC_RELOAD; }", c.c_str(), LrW().c_str(),
+                         i.addr + 4, CallPointer("uint32_t(" + Ctr() + ")").c_str()));
             } else if (Always(i.Bo())) {
                 EmitIndirect(i);
             } else {
@@ -485,12 +496,24 @@ void CodeGen::EmitPass(const std::vector<uint32_t>& body, bool entry_first) {
     unknown_calls_ = false;
     callees_.clear();
     reloads_.clear();
-    if (!entry_first) {
+    if (!resume_at_.empty()) {
+        for (uint32_t at : resume_at_) Flow(at);
+        reachable_ = false;
+    } else if (!entry_first) {
         Flow(entry_);
         reachable_ = false;
     }
     if (body.empty()) Line(Fmt("\tppc_trap(ctx, 0x%Xu, \"function was not decoded\");", entry_));
     EmitBody(body);
+}
+
+// catch exits and longjmp load r1 from a context
+bool CodeGen::LoadsContext() const {
+    for (uint32_t va : body_set_) {
+        Insn i = an_.At(va);
+        if ((i.op == Op::ld || i.op == Op::lwz) && i.Rt() == 1 && i.Ra() != 1) return true;
+    }
+    return false;
 }
 
 bool CodeGen::BeginFunction(uint32_t entry) {
@@ -500,6 +523,8 @@ bool CodeGen::BeginFunction(uint32_t entry) {
     const std::vector<uint32_t>& body = an_.Body(entry);
     body_set_ = std::set<uint32_t>(body.begin(), body.end());
     CollectLabels(body);
+    labels_.insert(resume_at_.begin(), resume_at_.end());
+    to_context_ = LoadsContext();
     bool entry_first = !body.empty() && body.front() == entry;
     if (!entry_first) labels_.insert(entry);
     return entry_first;
@@ -576,16 +601,48 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     // huge functions take clang minutes to optimise
     constexpr size_t kMaxOptimisedLabels = 1500;
     const char* kind = labels_.size() > kMaxOptimisedLabels ? "PPC_UNOPTIMISED_FUNC" : "PPC_FUNC";
-    out += Fmt("%s(__imp__%s) {\n", kind, name.c_str());
+    bool resume = !resume_at_.empty();
+    out += Fmt("%s(%s%s) {\n", kind, resume ? "resume_" : "__imp__", name.c_str());
     out += Declarations();
-    if (!entry_first) out += Fmt("\tgoto loc_%08X;\n", entry);
+    if (resume) {
+        out += "\tswitch (uint32_t(ctx.ctr)) {\n";
+        for (uint32_t at : resume_at_) out += Fmt("\tcase 0x%Xu: goto loc_%08X;\n", at, at);
+        out += "\tdefault: ppc_trap(ctx, uint32_t(ctx.ctr), \"entered where no exception goes on\");\n\t}\n";
+    } else if (!entry_first) {
+        out += Fmt("\tgoto loc_%08X;\n", entry);
+    }
     out += body_;
     out += "}\n#undef PPC_SPILL\n#undef PPC_RELOAD\n";
     for (uint32_t c : reloads_) out += Fmt("#undef PPC_RELOAD_%08X\n", c);
+    if (resume) return out + "\n";
     if (an_.cfg.trace.count(entry))
         out += Fmt("PPC_TRACED_FUNC(%s, __imp__%s, 0x%Xu)\n\n", name.c_str(), name.c_str(), entry);
     else
         out += Fmt("PPC_WEAK_FUNC(%s, __imp__%s)\n\n", name.c_str(), name.c_str());
+    return out;
+}
+
+// Code labels named by the handler's tables or a catch block
+std::vector<uint32_t> CodeGen::ResumePoints(uint32_t entry) const {
+    const Function& f = an_.functions.at(entry);
+    if (module_ || !f.handler || f.kind != Kind::Code) return {};
+    std::vector<uint32_t> points;
+    for (uint32_t va : an_.Body(entry))
+        if (va != entry && an_.data_labels.count(va)) points.push_back(va);
+    return points;
+}
+
+// The function again, entered at its resume points
+std::string CodeGen::EmitResume(uint32_t entry) {
+    resume_at_ = ResumePoints(entry);
+    if (resume_at_.empty()) return "";
+    for (uint32_t at : resume_at_) resume_points_.emplace(at, entry);
+    size_t insn_count = insn_count_;
+    std::map<std::string, size_t> unimpl = unimpl_;
+    std::string out = EmitFunction(entry);
+    insn_count_ = insn_count;
+    unimpl_ = unimpl;
+    resume_at_.clear();
     return out;
 }
 
@@ -611,7 +668,7 @@ std::string CodeGen::EmitLocalCopy(uint32_t entry) {
 
 std::string CodeGen::EmitImport(uint32_t entry, uint32_t slot) {
     std::string name = Sub(entry);
-    std::string out = Fmt("PPC_FUNC(__imp__%s) { ppc_import(ctx, base, %u); }\n", name.c_str(), slot);
+    std::string out = Fmt("PPC_FUNC(__imp__%s) { %s; }\n", name.c_str(), CallImport(slot).c_str());
     out += Fmt("PPC_WEAK_FUNC(%s, __imp__%s)\n\n", name.c_str(), name.c_str());
     return out;
 }

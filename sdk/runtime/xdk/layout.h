@@ -1,5 +1,5 @@
 #pragma once
-// XDK layouts from sdk/xdk/<build>/layout.toml; unknown ones stop the game
+// From sdk/xdk/<build>/layout.toml, unknown ones stop the game
 #include <cstdint>
 #include <cstdlib>
 #include <iterator>
@@ -122,6 +122,13 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_VertexShader_LiteralBase
 #define XDK_VertexShader_LiteralBase 0xFFFFFFFFu
 #endif
+// the literal list as 3529 and later have it
+#ifndef XDK_LiteralList_Bytes
+#define XDK_LiteralList_Bytes 0x10
+#endif
+#ifndef XDK_LiteralList_Entries
+#define XDK_LiteralList_Entries 0x14
+#endif
 #ifndef XDK_PixelShader_Container
 #define XDK_PixelShader_Container 0xFFFFFFFFu
 #endif
@@ -206,6 +213,9 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_Device_VblankEvent
 #define XDK_Device_VblankEvent 0xFFFFFFFFu
 #endif
+#ifndef XDK_Device_PresentInterval
+#define XDK_Device_PresentInterval 0xFFFFFFFFu
+#endif
 #ifndef XDK_Device_CreateFlags
 #define XDK_Device_CreateFlags 0xFFFFFFFFu
 #endif
@@ -217,6 +227,9 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #endif
 #ifndef XDK_Device_TilingExtent
 #define XDK_Device_TilingExtent 0xFFFFFFFFu
+#endif
+#ifndef XDK_Surface_Texture
+#define XDK_Surface_Texture 0xFFFFFFFFu
 #endif
 #ifndef XDK_Texture_FetchConstant
 #define XDK_Texture_FetchConstant 0xFFFFFFFFu
@@ -287,18 +300,6 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_XAudio_SourceXma
 #define XDK_XAudio_SourceXma 0xFFFFFFFFu
 #endif
-#ifndef XDK_XAudio_SourceDoneCallback
-#define XDK_XAudio_SourceDoneCallback 0xFFFFFFFFu
-#endif
-#ifndef XDK_XAudio_SourceDoneContext
-#define XDK_XAudio_SourceDoneContext 0xFFFFFFFFu
-#endif
-#ifndef XDK_XAudio_PacketContext
-#define XDK_XAudio_PacketContext 0xFFFFFFFFu
-#endif
-#ifndef XDK_XAudio_EffectOutputArg
-#define XDK_XAudio_EffectOutputArg 0xFFFFFFFFu
-#endif
 #ifndef XDK_Device_ClipPlanes
 #define XDK_Device_ClipPlanes 0xFFFFFFFFu
 #endif
@@ -310,6 +311,14 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #endif
 #ifndef XDK_VertexBuffer_Size
 #define XDK_VertexBuffer_Size 0xFFFFFFFFu
+#endif
+// 1: levels set on a stopped voice glide once it plays
+#ifndef XDK_XAudio_StoppedLevelsGlide
+#define XDK_XAudio_StoppedLevelsGlide 0
+#endif
+// 1: a packet starts at the place set before it began
+#ifndef XDK_XAudio_PlaceBeforeStart
+#define XDK_XAudio_PlaceBeforeStart 0
 #endif
 #ifndef XDK_XAudio_VoiceSourcePart
 #define XDK_XAudio_VoiceSourcePart 0xFFFFFFFFu
@@ -370,4 +379,22 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #endif
 #ifndef XDK_Device_CommandBuffer
 #define XDK_Device_CommandBuffer 0xFFFFFFFFu
+#endif
+// XAudio2: the first builds' queues and levels
+#ifndef XDK_XAudio2_Early
+#define XDK_XAudio2_Early 0
+#endif
+// GetState has no flags, always the samples played
+#ifndef XDK_XAudio2_StateNoFlags
+#define XDK_XAudio2_StateNoFlags 0
+#endif
+// XAudio2: levels ramp four frames at a time
+#ifndef XDK_XAudio2_RampsByFour
+#define XDK_XAudio2_RampsByFour 0
+#endif
+#ifndef XDK_XAudio2_VoiceDetailsChannels
+#define XDK_XAudio2_VoiceDetailsChannels 0xFFFFFFFFu
+#endif
+#ifndef XDK_XAudio2_VoiceDetailsRate
+#define XDK_XAudio2_VoiceDetailsRate 0xFFFFFFFFu
 #endif

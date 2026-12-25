@@ -66,6 +66,7 @@ struct Image {
     uint32_t title_id = 0;
     uint32_t stack_size = 0;
     uint32_t heap_size = 0;
+    uint32_t exports = 0;  // a DLL's export table
     uint32_t pdata = 0;
     uint32_t pdata_size = 0;
     std::vector<Section> sections;
