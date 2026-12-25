@@ -72,6 +72,7 @@ constexpr uint32_t kMsaa[] = {0, 2, 4, 8};
 constexpr uint32_t kAniso[] = {0, 2, 4, 8, 16};
 constexpr uint32_t kFovs[] = {0, 50, 55, 60, 65, 75, 80, 85, 90, 95, 100, 105, 110};
 constexpr uint32_t kSens[] = {10, 25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500, 750, 1000};
+constexpr uint32_t kSubtitleSizes[] = {50, 75, 100, 125, 150, 175, 200};
 constexpr const char* kModeNames[] = {"Fullscreen", "Borderless", "Windowed"};
 constexpr const char* kAspectNames[] = {"Auto", "16:9", "16:10", "21:9"};
 constexpr const char* kIconNames[] = {"Auto", "Xbox", "PlayStation"};
@@ -199,6 +200,14 @@ const Item kGame[] = {
      [](int i) { S().custom_textures = i != 0; }, nullptr},
 };
 
+const Item kSubtitles[] = {
+    {"SUBSIZE", "Size", 7, [] { return Nearest(kSubtitleSizes, options::subtitle_size); },
+     [](int i) { options::subtitle_size = kSubtitleSizes[i]; },
+     [](int i) -> std::string { return std::to_string(kSubtitleSizes[i]) + "%"; }},
+    {"SUBCENTER", "Centered", 2, [] { return int(options::subtitle_center); },
+     [](int i) { options::subtitle_center = i != 0; }, nullptr},
+};
+
 struct Page {
     const char* window;
     const char* heading;
@@ -209,13 +218,14 @@ const Page kPages[] = {
     {"recomp_display", "DISPLAY", kDisplay, int(std::size(kDisplay))},
     {"recomp_graphics", "GRAPHICS", kGraphics, int(std::size(kGraphics))},
     {"recomp_game", "GAME", kGame, int(std::size(kGame))},
+    {"recomp_subtitles", "SUBTITLES", kSubtitles, int(std::size(kSubtitles))},
 };
 
 // last value written or read per page/item, -2 none yet
 struct State {
     int written = -2;
 };
-State g_state[3][8];
+State g_state[std::size(kPages)][8];
 uint32_t g_opt = 0;
 bool g_hdr_on = false;
 
@@ -351,7 +361,7 @@ void AddMenus(Guest& g, uint32_t root) {
     g.Virtual(root, kRegDeleteChild, main_index);
 
     uint32_t hub = NewScreen(g, root, like, "options_recomp", "RECOMP SETTINGS");
-    for (int p = 0; p < 3 && hub; p++) {
+    for (int p = 0; p < int(std::size(kPages)) && hub; p++) {
         std::string heading = kPages[p].heading;
         Add(g, hub, {{"CLASSNAME", "CubeButton"},
                      {"ACCELLERATOR_3", "GUI_LEFT,,noop()"},
@@ -412,7 +422,7 @@ void Sync(PPCContext& ctx, uint8_t* base, uint32_t opt) {
     }
     Guest g(ctx, base);
     bool changed = false;
-    for (int p = 0; p < 3; p++) {
+    for (int p = 0; p < int(std::size(kPages)); p++) {
         const Page& page = kPages[p];
         for (int i = 0; i < page.count; i++) {
             const Item& item = page.items[i];

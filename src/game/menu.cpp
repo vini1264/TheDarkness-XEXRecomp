@@ -335,6 +335,14 @@ void Ui(double fps) {
             ImGui::SetItemTooltip("The controller buttons shown by the game: Auto follows the controller in use");
         }
         {
+            int size = int(options::subtitle_size);
+            if (ImGui::SliderInt("Subtitle size", &size, 50, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+                options::subtitle_size = uint32_t(size);
+            changed |= ImGui::IsItemDeactivatedAfterEdit();
+        }
+        changed |= ImGui::Checkbox("Centered subtitles", &options::subtitle_center);
+        ImGui::SetItemTooltip("Off keeps the dialogue on the left, as the game has it; cutscenes are always centered");
+        {
             uint32_t& language = app::Get().language;
             const char* shown = "System language";
             for (const app::GameLanguage& l : app::LanguageFiles())

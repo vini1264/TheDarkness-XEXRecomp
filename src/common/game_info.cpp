@@ -19,6 +19,8 @@ const app::GameInfo app::kGame = {
         {"mouse_sensitivity", nullptr, &options::mouse_sensitivity},
         {"aspect_ratio", nullptr, &options::aspect_ratio},
         {"button_icons", nullptr, &options::button_icons},
+        {"subtitle_size", nullptr, &options::subtitle_size},
+        {"subtitle_center", &options::subtitle_center, nullptr},
     },
     .load = key_binds::Load,
     .save = nullptr,
