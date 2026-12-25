@@ -35,6 +35,13 @@ void Start(void* hwnd);
 
 }  // namespace pc_controls
 
+namespace frame_time {
+
+// host time of the frame for the mouse look, once a frame, else 0
+double TakeLook();
+
+}  // namespace frame_time
+
 namespace fps_counter {
 
 void SetFps(double fps);

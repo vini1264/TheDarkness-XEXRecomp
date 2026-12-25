@@ -80,7 +80,11 @@ bool CursorShown();
 bool CursorInWindow(float& x, float& y);
 float WindowAspect();  // 0 without a window
 bool TakePcEvent(PcEvent& out);  // keys released on focus loss
-void TakeMouseMotion(int32_t& dx, int32_t& dy);  // right and down positive
+// host clock in seconds, as the time of mouse packets
+double HostTime();
+// the motion up to a host time, spread evenly between packets; right and down positive
+void TakeMouseMotion(double until, double& dx, double& dy);
+bool DropMouseMotion();  // false if there was none
 // true when handled
 bool PcMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result);
 void AttachWindow(void* hwnd);

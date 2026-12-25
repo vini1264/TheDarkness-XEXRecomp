@@ -9,14 +9,20 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bitset>
+#include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <utility>
 
 #include "core/log.h"
 
 namespace input {
+
+double HostTime() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 namespace {
 
@@ -32,7 +38,28 @@ std::atomic<HWND> g_hwnd = nullptr;
 std::mutex g_lock;
 std::deque<PcEvent> g_events;
 std::bitset<0x1100> g_down;
-int64_t g_dx = 0, g_dy = 0;
+
+// its motion is turned over the time to the next one
+struct Packet {
+    double from, to;
+    double dx, dy;
+};
+std::deque<Packet> g_motion;
+double g_last_packet = 0, g_gap = 0;
+
+// under g_lock
+void AddMotion(int32_t dx, int32_t dy) {
+    constexpr double kReport = 0.0085, kStep = 0.06, kKept = 0.5;  // seconds, the first at 125 Hz
+    if (!dx && !dy) return;
+    double now = HostTime(), gap = now - g_last_packet;
+    // a slow hand sends single counts, each a pixel or so
+    bool slow = std::abs(dx) <= 2 && std::abs(dy) <= 2;
+    double last = std::exchange(g_gap, gap);
+    double span = slow && gap < kStep * 2 ? (std::min)((gap + (std::min)(last, gap * 2)) / 2, kStep) : (std::min)(gap, kReport);
+    g_motion.push_back({now, now + span, double(dx), double(dy)});
+    g_last_packet = now;
+    while (g_motion.front().to < now - kKept) g_motion.pop_front();
+}
 
 void Push(uint16_t key, bool down, uint16_t unicode = 0) {
     if (key < g_down.size()) {
@@ -47,7 +74,7 @@ void Push(uint16_t key, bool down, uint16_t unicode = 0) {
 void ReleaseAll() {
     for (uint16_t k = 0; k < g_down.size(); k++)
         if (g_down[k]) Push(k, false);
-    g_dx = g_dy = 0;
+    g_motion.clear();
 }
 
 uint16_t Unicode(UINT vk, UINT scan) {
@@ -88,10 +115,8 @@ void PostHold() {
 
 void RawMouse(const RAWMOUSE& m) {
     std::lock_guard lock(g_lock);
-    if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE)) {  // ignore absolute positions (tablets, RDP)
-        g_dx += m.lLastX;
-        g_dy += m.lLastY;
-    }
+    // ignore absolute positions (tablets, RDP)
+    if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE)) AddMotion(m.lLastX, m.lLastY);
     constexpr std::pair<USHORT, USHORT> kButtons[] = {
         {RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP},     {RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP},
         {RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP}, {RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP},
@@ -155,11 +180,27 @@ bool TakePcEvent(PcEvent& out) {
     return true;
 }
 
-void TakeMouseMotion(int32_t& dx, int32_t& dy) {
+void TakeMouseMotion(double until, double& dx, double& dy) {
+    until -= 0.001;  // the frame clock can run this far ahead
     std::lock_guard lock(g_lock);
-    dx = int32_t(g_dx);
-    dy = int32_t(g_dy);
-    g_dx = g_dy = 0;
+    dx = dy = 0;
+    for (Packet& p : g_motion) {
+        if (p.from >= until) continue;
+        double part = until < p.to ? (until - p.from) / (p.to - p.from) : 1;
+        dx += p.dx * part;
+        dy += p.dy * part;
+        p.dx -= p.dx * part;
+        p.dy -= p.dy * part;
+        p.from = until;
+    }
+    std::erase_if(g_motion, [&](const Packet& p) { return p.to <= until; });
+}
+
+bool DropMouseMotion() {
+    std::lock_guard lock(g_lock);
+    bool moved = !g_motion.empty();
+    g_motion.clear();
+    return moved;
 }
 
 void AttachWindow(void* window) {

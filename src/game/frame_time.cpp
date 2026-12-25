@@ -2,7 +2,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
+#include "core/input.h"
+#include "game/options.h"
 #include "xdk/hle.h"
 
 namespace {
@@ -14,6 +17,7 @@ double g_steps[kFrames];
 int g_count = 0;
 double g_real = 0;
 double g_even = 0;
+thread_local double g_look_at = 0;  // only the client thread turns the view
 
 // mean of the steps near the median: a hitch doesn't count
 double Step() {
@@ -106,6 +110,18 @@ void StickTime(PPCContext& ctx, uint8_t* base) {
     ctx.f[30] = 0;  // 1/120 s, which skipped frames at 120 FPS
 }
 
+// Turns under 0.17 degrees a tick weren't sent, and the view jerked back
+bool SmallTurn(PPCContext& ctx, uint8_t* base) {
+    (void)base;
+    if (!uint8_t(ctx.r[SYM_Turn_FullReg])) return false;  // packed for the network
+    constexpr float kLeast = 0.00005f;      // half a look unit
+    uint32_t before = uint32_t(ctx.r[SYM_Turn_BeforeReg]), after = uint32_t(ctx.r[SYM_Turn_AfterReg]);
+    for (uint32_t row = 0; row < 48; row += 16)
+        for (uint32_t at = row; at < row + 12; at += 4)
+            if (std::abs(LoadFloat(after + at) - LoadFloat(before + at)) > kLeast) return true;
+    return false;
+}
+
 // time in seconds, a double at r3
 PPC_EXTERN_FUNC(__imp__sub_820C86A8);
 PPC_FUNC(sub_820C86A8) {
@@ -113,5 +129,13 @@ PPC_FUNC(sub_820C86A8) {
     uint32_t out = uint32_t(ctx.r[3]);
     __imp__sub_820C86A8(ctx, base);
     if (!frame) return;
-    StoreDouble(out, Even(LoadDouble(out)));
+    double real = LoadDouble(out), even = Even(real);
+    g_look_at = input::HostTime() + even - real;
+    StoreDouble(out, even);
 }
+
+namespace frame_time {
+
+double TakeLook() { return std::exchange(g_look_at, 0); }
+
+}  // namespace frame_time

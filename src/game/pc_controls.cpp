@@ -1,4 +1,4 @@
-// PC keyboard and mouse support re-enabled from the game code
+// PC keyboard and mouse as CInputContext events
 #include "game/menu.h"
 #include "game/options.h"
 
@@ -232,8 +232,6 @@ PPC_FUNC(sub_82795078) {
     ctx.r[3] = context + 0x14;
     __imp__sub_820C85A8(ctx, base);
     uint32_t id = uint32_t(port);
-    int32_t dx, dy;
-    input::TakeMouseMotion(dx, dy);
     // menus: cursor drives the front end, no look
     uint32_t front_end = g_front_end;
     bool menu = front_end && kernel::R32(front_end + kMenuWindow) && input::MouseHeld();
@@ -276,9 +274,8 @@ PPC_FUNC(sub_82795078) {
         Press(ctx, base, context, id, g_tab_target < tab ? kLeft : kRight);
         g_tab_from = tab;
     }
-    if (menu && (dx || dy)) key_glyphs::NoteKeyboard();
+    if (menu && input::DropMouseMotion()) key_glyphs::NoteKeyboard();
     input::ShowCursor(menu && key_glyphs::Keyboard());
-    if (menu) dx = dy = 0;
     input::PcEvent e;
     while (input::TakePcEvent(e)) {
         uint32_t scan = ScanOf(e.key);
@@ -329,6 +326,8 @@ PPC_FUNC(sub_82795078) {
         if (e.down) KeyDown(ctx, base, context, id, scan, e.unicode);
         if (!e.down || scan >= kWheelUp) KeyUp(ctx, base, context, id, scan);  // wheel notches release at once
     }
+    double dx = 0, dy = 0;
+    if (double at = frame_time::TakeLook(); at && !menu) input::TakeMouseMotion(at, dx, dy);
     if (dx || dy) {
         key_glyphs::NoteKeyboard();
         double scale = kDegreesPerCount * options::mouse_sensitivity / 100.0 * kUnitsPerDegree;

@@ -110,6 +110,9 @@ Command_FullReg         = 22          # 1 for a whole tick, 0 for the view's par
 Command_StepReg         = 30          # an f register
 Command_First           = 0           # the first command in a packet, and a command's header size
 Command_Header          = 4
+Turn_BeforeReg          = 27          # registers of SmallTurn: an object's matrix as last sent
+Turn_AfterReg           = 28          # and now
+Turn_FullReg            = 29          # 0 when packed for the network
 Player_LookScaleX       = 0x2284      # the look sensitivity the mouse divides by
 Player_LookScaleY       = 0x2288
 Player_TickFraction     = 40          # its fraction of a 30 Hz tick
@@ -196,6 +199,12 @@ at = 0x821C991C         # and done: the player's fraction of the tick in f0
 call = "CommandDone"
 regs = ["r15", "r16", "r17", "r18", "r21", "r22", "r26", "f0"]
 
+[[hook]]
+at = 0x82390D44         # an object's turn since the last tick sent to the client, f6 its cosine (frame_time.cpp)
+call = "SmallTurn"
+regs = ["r24", "r25", "r26", "r27", "r28", "r29"]
+on_true = 0x82390D4C
+
 # Title Update #1 (TU_1A581VE_0000004000000.0000000000081, in assets as the console downloads it): the whole image
 # linked again, its code moved; the fields of the player and the front end the hooks read moved with it (the same
 # reads in 823FCF68, 821570E8 and 82367F98 matched instruction by instruction)
@@ -207,6 +216,8 @@ sha1 = "e33f7f3aae10b77f7a7be5542ea09fc02636b805"
 0x821C9788 = 0x821CCF08  # CommandStep
 0x821C991C = 0x821CCFF0  # CommandDone
 0x823FC688 = 0x824019D8  # StickTime
+0x82390D44 = 0x82395F0C  # SmallTurn, the function rewritten in the update
+0x82390D4C = 0x82395DDC
 
 [update.data]
 FrontEnd_ScreenW        = 0x414
@@ -228,3 +239,6 @@ Command_FullReg         = 21
 Command_StepReg         = 1
 Command_First           = 1
 Command_Header          = 5
+Turn_BeforeReg          = 25
+Turn_AfterReg           = 26
+Turn_FullReg            = 24
