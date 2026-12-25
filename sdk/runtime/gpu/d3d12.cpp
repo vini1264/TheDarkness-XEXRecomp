@@ -9,6 +9,7 @@
 #include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
+#include "gpu/volumes.h"
 #include "gpu/xenos_format.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -431,7 +432,7 @@ struct PipelineKey {
     float poly_offset[2] = {};
     uint32_t topology = 0;
     uint32_t strip_cut = 0;
-    uint32_t unused = 0;
+    uint32_t depth_bounds = 0;
 };
 
 // cache/pipelines.bin: header, then record + DXIL per pipeline
@@ -954,6 +955,8 @@ private:
     void TakeBuilt();
     bool Async() const { return app::Get().async_shaders && !cap_; }
     void FillPipelineDesc(const PipelineKey& k, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const;
+    HRESULT CreatePipeline(const PipelineKey& k, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d,
+                           ComPtr<ID3D12PipelineState>& out) const;
     ID3D12PipelineState* EnsureResolvePipeline(DXGI_FORMAT rtv, bool ms, bool filter = false);
     uint32_t Samples(uint32_t want);
     uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_ : title; }
@@ -1075,6 +1078,7 @@ private:
 
     ComPtr<IDXGIFactory4> factory_;
     ComPtr<ID3D12Device> dev_;
+    ComPtr<ID3D12Device2> bounds_dev_;  // null without depth bounds
     // physical memory as a GPU buffer (OpenGuestMemory)
     ComPtr<ID3D12Heap> guest_heap_;
     ComPtr<ID3D12Resource> guest_buf_;
@@ -1248,6 +1252,8 @@ private:
     // recording thread: own command list, ring and descriptors
     struct Lane {
         ComPtr<ID3D12GraphicsCommandList> cl;
+        ComPtr<ID3D12GraphicsCommandList1> bounds_cl;  // cl, null without depth bounds
+        VolumeCut cut;
         ComPtr<ID3D12CommandAllocator> allocs[kFrames];
         UploadChunks rings[kFrames];
         uint64_t chunk_size = kUploadChunk;
@@ -1399,6 +1405,10 @@ bool D3D12Backend::CreateDevice() {
     BOOL tear = FALSE;
     if (SUCCEEDED(factory_.As(&f5))) f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear));
     tearing_ = tear;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS2 o2{};
+    if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &o2, sizeof(o2)))) {
+        if (o2.DepthBoundsTestSupported) dev_.As(&bounds_dev_);
+    }
     D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3{};
     if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof(o3)))) {
         // older Proton breaks these and AMD's driver crashes
@@ -1551,6 +1561,9 @@ void D3D12Backend::CreateFrames() {
         dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, first, nullptr, IID_PPV_ARGS(&lane.cl));
         lane.cl->Close();
     }
+    for (auto& lane : lanes_) {
+        if (bounds_dev_) lane->cl.As(&lane->bounds_cl);
+    }
 
     D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_OCCLUSION, kQueryCount, 0};
     dev_->CreateQueryHeap(&qd, IID_PPV_ARGS(&query_heap_));
@@ -1608,10 +1621,10 @@ void D3D12Backend::LoadPipelineCache() {
         d.VS = cached[i].vs;
         d.PS = cached[i].ps;
         d.CachedPSO = cached[i].blob;
-        if (SUCCEEDED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&made[i])))) return;
+        if (SUCCEEDED(CreatePipeline(cached[i].key, d, made[i]))) return;
         stale = true;
         d.CachedPSO = {};
-        dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&made[i]));
+        CreatePipeline(cached[i].key, d, made[i]);
     };
     pool_.Run(cached.size(), make);
 
@@ -2227,6 +2240,41 @@ void D3D12Backend::FillPipelineDesc(const PipelineKey& k, D3D12_GRAPHICS_PIPELIN
     d.SampleDesc.Count = k.samples;
 }
 
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE kType, class T>
+struct alignas(void*) PipelinePart {
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = kType;
+    T value;
+};
+
+// depth bounds only come in a stream; such draws have no colour
+HRESULT D3D12Backend::CreatePipeline(const PipelineKey& k, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d,
+                                     ComPtr<ID3D12PipelineState>& out) const {
+    if (!k.depth_bounds) return dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&out));
+    if (!bounds_dev_) return E_NOTIMPL;
+    const D3D12_DEPTH_STENCIL_DESC& ds = d.DepthStencilState;
+    struct {
+        PipelinePart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> root;
+        PipelinePart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE> vs;
+        PipelinePart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> raster;
+        PipelinePart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1> depth;
+        PipelinePart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> topology;
+        PipelinePart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> format;
+        PipelinePart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> samples;
+        PipelinePart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, D3D12_CACHED_PIPELINE_STATE> cached;
+    } parts;
+    parts.root.value = d.pRootSignature;
+    parts.vs.value = d.VS;
+    parts.raster.value = d.RasterizerState;
+    parts.depth.value = {ds.DepthEnable, ds.DepthWriteMask, ds.DepthFunc, ds.StencilEnable, ds.StencilReadMask,
+                         ds.StencilWriteMask, ds.FrontFace, ds.BackFace, TRUE};
+    parts.topology.value = d.PrimitiveTopologyType;
+    parts.format.value = d.DSVFormat;
+    parts.samples.value = d.SampleDesc;
+    parts.cached.value = d.CachedPSO;
+    D3D12_PIPELINE_STATE_STREAM_DESC stream{sizeof(parts), &parts};
+    return bounds_dev_->CreatePipelineState(&stream, IID_PPV_ARGS(&out));
+}
+
 ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PipelineKey& k, const Variant& vs, const Variant* ps) {
     Lane& lane = L();
     if (lane.last_pso && std::memcmp(&k, &lane.last_key, sizeof(k)) == 0) return lane.last_pso;
@@ -2280,7 +2328,7 @@ ComPtr<ID3D12PipelineState> D3D12Backend::MakePipeline(const BuiltPipeline& b) c
     d.VS = b.vs;
     d.PS = b.ps;
     ComPtr<ID3D12PipelineState> pso;
-    if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) {
+    if (FAILED(CreatePipeline(b.key, d, pso))) {
         LOGE("D3D12: pipeline %016llx failed", static_cast<unsigned long long>(Hash64(&b.key, sizeof(b.key))));
     }
     return pso;
@@ -3843,6 +3891,8 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     if (exporting && !exports) return skip("no memory export stream");
     L().direct = DirectStreams(a, vs->info);
     uint64_t room = DrawRoom(a, vs->info, L().direct);
+    bool cut = L().bounds_cl && !hooks_ && IsVolume(s, a);
+    if (cut) room += a.count * 4ull;
     RingRoom(room, 16);
     BindViews(s, vs->info, ps_info);
 
@@ -3882,13 +3932,24 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     bool strip = topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
     // strips restart at all-ones index
     if (strip && Bits(s.Reg(kPaSuScModeCntl), 21, 1)) k.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+    k.depth_bounds = cut && k.ds_format && CutVolume(s, a, presents_, L().cut);
     ID3D12PipelineState* pso = EnsurePipeline(k, *vs, ps);
+    if (!pso && k.depth_bounds) {
+        k.depth_bounds = 0;
+        pso = EnsurePipeline(k, *vs, ps);
+    }
     if (!pso) {
         Flag(bound, &Target::waited);
         return skip("pipeline still building or failed");
     }
     g_perf.draws++;
     Flag(bound, &Target::drawn);
+    if (k.depth_bounds) {
+        Alloc ib = Upload(size_t(count) * 4, 4);
+        WriteIndices(L().cut, reinterpret_cast<uint32_t*>(ib.cpu));
+        D3D12_INDEX_BUFFER_VIEW view{ib.gpu, UINT(count) * 4, DXGI_FORMAT_R32_UINT};
+        L().cl->IASetIndexBuffer(&view);
+    }
 
     DrawConstants c{};
     FillDrawConstants(s, bound, c);
@@ -3941,7 +4002,14 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     if (exports) L().cl->SetGraphicsRootUnorderedAccessView(kRootExports, exports);
     bool counted = cap_ && CapQuery();
     if (counted) L().cl->BeginQuery(cap_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(cap_counted_.size()));
-    L().cl->DrawIndexedInstanced(count, 1, 0, 0, 0);
+    if (k.depth_bounds) {
+        for (const VolumePart& p : L().cut.parts) {
+            L().bounds_cl->OMSetDepthBounds(p.near_z, p.far_z);
+            L().cl->DrawIndexedInstanced(p.count, 1, p.first, 0, 0);
+        }
+    } else {
+        L().cl->DrawIndexedInstanced(count, 1, 0, 0, 0);
+    }
     if (counted) {
         L().cl->EndQuery(cap_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(cap_counted_.size()));
         cap_counted_.push_back(cap_i_);

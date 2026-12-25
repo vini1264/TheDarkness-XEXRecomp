@@ -11,6 +11,7 @@
 #include "gpu/screenshot.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
+#include "gpu/volumes.h"
 #include "gpu/vulkan_api.h"
 #include "gpu/xenos_format.h"
 
@@ -1106,6 +1107,7 @@ private:
     bool custom_border_ = false;
     bool barycentrics_ = false;  // SV_Barycentrics, for ShaderOptions::barycentrics
     bool precise_ = false;
+    bool depth_bounds_ = false;
     bool robust_ = false;
     VkDeviceSize ubo_align_ = 256;
     VkDeviceSize ssbo_align_ = 16;
@@ -1241,6 +1243,7 @@ private:
         uint32_t raster[2] = {};
         float bias[3] = {};
         uint32_t topology[2] = {};
+        uint32_t bounded = 0;
         VkBuffer index_buffer = VK_NULL_HANDLE;
         VkDeviceSize index_offset = ~0ull;
         VkDescriptorSet sets[3] = {};
@@ -1339,6 +1342,7 @@ private:
         std::vector<KeptIndices> kept_indices = std::vector<KeptIndices>(kKeptUploads);
         uint64_t draw_fences = 0;
         uint64_t upload_epoch = 1;
+        VolumeCut cut;
         VkBuffer index_buffer = VK_NULL_HANDLE;
         VkDeviceSize index_offset = 0;
     };
@@ -1628,6 +1632,7 @@ bool VulkanBackend::CreateDevice() {
     aniso_ = has.features.samplerAnisotropy;
     wireframe_ = has.features.fillModeNonSolid;
     precise_ = has.features.occlusionQueryPrecise;
+    depth_bounds_ = has.features.depthBounds;
     robust_ = has.features.robustBufferAccess;
     mirror_once_ = has12.samplerMirrorClampToEdge;
 
@@ -1658,6 +1663,7 @@ bool VulkanBackend::CreateDevice() {
     f.samplerAnisotropy = aniso_;
     f.fillModeNonSolid = wireframe_;
     f.occlusionQueryPrecise = precise_;
+    f.depthBounds = depth_bounds_;
     f.robustBufferAccess = robust_;
     f.fragmentStoresAndAtomics = has.features.fragmentStoresAndAtomics;
     f.vertexPipelineStoresAndAtomics = has.features.vertexPipelineStoresAndAtomics;
@@ -2941,6 +2947,8 @@ constexpr VkDynamicState kDrawDynamic[] = {
     VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
     VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
     VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+    // last two only with the feature
+    VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_BOUNDS,
 };
 
 // any thread
@@ -2987,7 +2995,7 @@ VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k, VkShaderModule vs, 
     cb.attachmentCount = colors;
     cb.pAttachments = blend;
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = uint32_t(std::size(kDrawDynamic));
+    dy.dynamicStateCount = uint32_t(std::size(kDrawDynamic)) - (depth_bounds_ ? 0 : 2);
     dy.pDynamicStates = kDrawDynamic;
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = colors;
@@ -4289,12 +4297,30 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     if (exports) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_layout_, 3, 1, &exports, 0, nullptr);
     }
+    uint32_t bounded = depth_bounds_ && bound.ds && !hooks_ && IsVolume(s, a) && CutVolume(s, a, presents_, L().cut);
+    if (bounded) {
+        Alloc ib = Take(DataRing(), count * 4, 4);
+        bounded = ib.cpu != nullptr;
+        if (bounded) {
+            WriteIndices(L().cut, reinterpret_cast<uint32_t*>(ib.cpu));
+            L().index_buffer = ib.buffer;
+            L().index_offset = ib.offset;
+        }
+    }
+    if (depth_bounds_ && Latch(L().binds.bounded, bounded)) vkCmdSetDepthBoundsTestEnable(cmd, bounded);
     bool buffer_changed = Latch(L().binds.index_buffer, L().index_buffer);
     if (Latch(L().binds.index_offset, L().index_offset) || buffer_changed) {
         vkCmdBindIndexBuffer(cmd, L().index_buffer, L().index_offset, VK_INDEX_TYPE_UINT32);
     }
     uint32_t query = BeginCountedDraw();
-    vkCmdDrawIndexed(cmd, count, 1, 0, 0, 0);
+    if (bounded) {
+        for (const VolumePart& p : L().cut.parts) {
+            vkCmdSetDepthBounds(cmd, p.near_z, p.far_z);
+            vkCmdDrawIndexed(cmd, p.count, 1, p.first, 0, 0);
+        }
+    } else {
+        vkCmdDrawIndexed(cmd, count, 1, 0, 0, 0);
+    }
     EndCountedDraw(query);
     if (cap_ && query != UINT32_MAX) cap_counted_.emplace_back(cap_i_, query);
     L().binds.valid = true;

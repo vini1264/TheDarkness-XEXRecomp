@@ -1,6 +1,7 @@
 #include "app/app.h"
 #include "game/menu.h"
 #include "game/options.h"
+#include "game/shadow_volumes.h"
 
 const app::GameInfo app::kGame = {
     .title = L"The Darkness",
@@ -42,4 +43,5 @@ const app::GameInfo app::kGame = {
     },
     .frame_aspect = aspect::DisplayAspect,
     .no_gamma_textures = true,
+    .volume = shadow_volumes::Space,
 };

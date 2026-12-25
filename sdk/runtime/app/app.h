@@ -12,6 +12,12 @@ namespace input {
 struct Pad;
 }
 
+namespace gpu {
+struct State;
+struct DrawArgs;
+struct VolumeSpace;
+}
+
 namespace app {
 
 enum class DisplayMode : uint32_t { Fullscreen, Borderless, Windowed };
@@ -198,6 +204,8 @@ struct GameInfo {
     bool no_gamma_textures;  // the title samples none, so its shaders skip the check at each fetch
     // refresh rate cap follows the title's present interval
     bool title_frame_rate;
+    // any thread; a shadow volume's place, false: none
+    bool (*volume)(const gpu::State& s, const gpu::DrawArgs& a, gpu::VolumeSpace& out);
 };
 extern const GameInfo kGame;
 const Release* FoundRelease();  // null: the game this executable was made from

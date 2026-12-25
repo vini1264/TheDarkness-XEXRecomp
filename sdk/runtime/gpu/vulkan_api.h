@@ -118,6 +118,8 @@ namespace gpu {
     X(vkCmdSetStencilOp)                \
     X(vkCmdSetDepthBiasEnable)          \
     X(vkCmdSetDepthBias)                \
+    X(vkCmdSetDepthBoundsTestEnable)    \
+    X(vkCmdSetDepthBounds)              \
     X(vkCmdBindIndexBuffer)             \
     X(vkCmdDraw)                        \
     X(vkCmdDrawIndexed)                 \
