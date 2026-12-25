@@ -119,6 +119,7 @@ Player_TickFraction     = 40          # its fraction of a 30 Hz tick
 Player_AimState         = 10096       # 2 not aimed, 1 aiming, 0 aimed, 3 letting go
 Player_AimStart         = 10100       # the tick it began
 Player_AimQuery         = 7200        # the part of it 82128560 is asked about (r3), on the aim's way
+Player_EyeHeight        = 1872        # where the view last was, it follows the body smoothly
 # the loader, sleeps and locks (hooks.cpp)
 Loader_Global           = 0x82A690F8  # its 64 holds the loader, less 128
 Loader_RunJobReturn     = 0x821F15E8  # 821F1548's calls, as it makes them
@@ -205,6 +206,26 @@ call = "SmallTurn"
 regs = ["r24", "r25", "r26", "r27", "r28", "r29"]
 on_true = 0x82390D4C
 
+[[hook]]
+at = 0x821DE2BC         # the eye moved towards the body: its last place in r18, f19 seconds ago (lifts.cpp)
+call = "EyeOnLift"
+regs = ["r18", "f19"]
+
+[[hook]]
+at = 0x821DCE64         # the body placed for the view: object r22, place r25, world r27, r23 not the view
+call = "SpreadRide"
+regs = ["r22", "r23", "r25", "r27"]
+
+[[hook]]
+at = 0x821DE450         # the eye's place f20 f21, the body r16, now f14, every frame (wall_view.cpp)
+call = "EyePlace"
+regs = ["r16", "f14", "f20", "f21"]
+
+[[hook]]
+at = 0x821DE4C8         # the eye too far from its place: how far f0, the most f9, seconds since a wall f13, now f14
+call = "EyeOffWall"
+regs = ["f0", "f9", "f13", "f14"]
+
 # Title Update #1 (TU_1A581VE_0000004000000.0000000000081, in assets as the console downloads it): the whole image
 # linked again, its code moved; the fields of the player and the front end the hooks read moved with it (the same
 # reads in 823FCF68, 821570E8 and 82367F98 matched instruction by instruction)
@@ -218,6 +239,10 @@ sha1 = "e33f7f3aae10b77f7a7be5542ea09fc02636b805"
 0x823FC688 = 0x824019D8  # StickTime
 0x82390D44 = 0x82395F0C  # SmallTurn, the function rewritten in the update
 0x82390D4C = 0x82395DDC
+0x821DE2BC = 0x821E18A4  # EyeOnLift
+0x821DCE64 = 0x821E0444  # SpreadRide
+0x821DE450 = 0x821E1A38  # EyePlace
+0x821DE4C8 = 0x821E1AB8  # EyeOffWall
 
 [update.data]
 FrontEnd_ScreenW        = 0x414
@@ -230,6 +255,7 @@ Player_TickFraction     = 44
 Player_AimState         = 9916
 Player_AimStart         = 9920
 Player_AimQuery         = 7272
+Player_EyeHeight        = 1904
 Extras_List             = 0x1398
 Client_Commands         = 2856
 Client_CommandTime      = 3128

@@ -51,6 +51,7 @@ constexpr double kAimSeconds = 0.1;
 uint32_t g_aim_player = 0;
 double g_aim = -1;  // 0..1, -1 unknown
 int64_t g_aim_time = 0;
+bool g_aimed = false;  // the player walks at the aim's speed
 
 int64_t Now(int64_t* frequency) {
     LARGE_INTEGER q, f;
@@ -95,6 +96,7 @@ PPC_FUNC(sub_821570E8) {
     if (!viewport) return;
     uint32_t player = std::exchange(g_aim_player, 0u);
     if (!player) g_aim = -1;
+    else g_aimed = !(base[player + SYM_Player_AimState] & 2);
     float aimed = LoadFloat(viewport + 260);
     if (player && Aim(base, player, world, aimed)) {
         StoreFloat(viewport + 260, aimed);
@@ -127,4 +129,17 @@ PPC_FUNC(sub_82128560) {
     uint32_t player = uint32_t(ctx.r[3]) - SYM_Player_AimQuery;
     if (base[player + SYM_Player_AimState] <= 3) g_aim_player = player;
     __imp__sub_82128560(ctx, base);
+}
+
+// A move keeps the speed it had when sent: sent again when the aim changes
+PPC_EXTERN_FUNC(sub_823FCB20);
+PPC_EXTERN_FUNC(__imp__sub_823FC650);
+PPC_FUNC(sub_823FC650) {  // the client's stick look, every frame
+    static bool sent = false;
+    if (g_aimed != sent) {
+        sent = g_aimed;
+        PPCContext call = ctx;
+        sub_823FCB20(call, base);
+    }
+    __imp__sub_823FC650(ctx, base);
 }
