@@ -56,6 +56,12 @@ float LoadFloat(uint32_t va) {
     return f;
 }
 
+void StoreFloat(uint32_t va, float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    kernel::W32(va, u);
+}
+
 double LoadDouble(uint32_t va) {
     uint64_t bits = uint64_t(kernel::R32(va)) << 32 | kernel::R32(va + 4);
     double d;
@@ -120,6 +126,16 @@ bool SmallTurn(PPCContext& ctx, uint8_t* base) {
         for (uint32_t at = row; at < row + 12; at += 4)
             if (std::abs(LoadFloat(after + at) - LoadFloat(before + at)) > kLeast) return true;
     return false;
+}
+
+// The creeping dark's turn by the keys or the left stick came a whole tick at once: the view takes its part
+PPC_EXTERN_FUNC(__imp__sub_826990B0);
+PPC_FUNC(sub_826990B0) {
+    bool view = uint32_t(ctx.lr) == SYM_Creep_TurnReturn && !uint8_t(ctx.r[SYM_Command_FullReg]);
+    uint32_t player = uint32_t(ctx.r[31]), turn = player + SYM_Player_CreepTurn;
+    float before = view ? LoadFloat(turn) : 0;
+    __imp__sub_826990B0(ctx, base);
+    if (view) StoreFloat(turn, before + (LoadFloat(turn) - before) * LoadFloat(player + SYM_Player_TickFraction));
 }
 
 // time in seconds, a double at r3
