@@ -3,6 +3,7 @@
 #include <string>
 
 #include "core/log.h"
+#include "game/console.h"
 #include "game/guest_registry.h"
 #include "xdk/hle.h"
 
@@ -114,7 +115,16 @@ PPC_FUNC(sub_82782D48) {
     g_not_run = false;
     __imp__sub_82782D48(ctx, base);
     if (g_not_run) AddLine(ctx, base, 0, "\xA7" "cf00ERROR: not a command, or its arguments wrong");
-    g_not_run = false;
+}
+
+bool console::Type(PPCContext& ctx, uint8_t* base, uint32_t console, const char* line) {
+    guest_reg::Guest g(ctx, base);
+    uint32_t holder = uint32_t(ctx.r[1]) + 0x80;
+    g.Call(SYM_String_Make, holder, g.Str(line));
+    ctx.r[3] = console;
+    ctx.r[4] = holder;
+    sub_82782D48(ctx, base);
+    return !g_not_run;
 }
 
 // r4: compiled script, 0 on failure

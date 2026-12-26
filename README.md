@@ -59,6 +59,7 @@ Supports Xbox, PlayStation and Switch controllers, with hot plugging and rumble.
 - **Fast walking** - Optionally makes walking straight as fast as walking diagonally, which is 41% faster in the original game (off by default, campaign only).
 - **Skip intro** - Start straight at the main menu, skipping the legal screen, warnings and logo videos.
 - **Developer console** - The game's command console works again, with its output restored. Open and close it with **Ctrl + Alt + '** (the key below Esc).
+- **autoexec.txt** - Place an `autoexec.txt` beside the exe with one console command per line (for example `xr_lodscale -1`, which removes the LOD pop-in) and they run at every start.
 - **Pause in background** - Optionally pauses the game when the window loses focus.
 - **Audio output** - Automatic, stereo, surround or mono.
 - **Performance** - Smooth streaming, no hitches on 4-core CPUs, and fast level loads.
