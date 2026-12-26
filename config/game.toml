@@ -124,6 +124,7 @@ Player_CreepTurn        = 8320        # the turn its creeping dark is about to m
 Player_SpeedSlow        = 10020       # walking speeds a tick: forward with a light push, forward, to the side
 Player_SpeedForward     = 10024
 Player_SpeedSide        = 10028
+Object_PreviousCopy     = 580         # its predicted copies are linked both ways, the next at 584
 Player_EyeHeight        = 1872        # where the view last was, it follows the body smoothly
 # the loader, sleeps and locks (hooks.cpp)
 Loader_Global           = 0x82A690F8  # its 64 holds the loader, less 128
@@ -227,6 +228,31 @@ call = "EyePlace"
 regs = ["r16", "f14", "f20", "f21"]
 
 [[hook]]
+at = 0x82166108         # is a character drawn a predicted copy? object r17, its next copy r11 (player_copy.cpp)
+call = "DrawnCopy"
+regs = ["r11", "r17"]
+
+[[hook]]
+at = 0x821658CC         # the same in 821657A0, object r31
+call = "PlacedCopy"
+regs = ["r11", "r31"]
+
+[[hook]]
+at = 0x821579D0         # and where what is tied to an object goes (821570E8), object r27
+call = "AttachedCopy"
+regs = ["r11", "r27"]
+
+[[hook]]
+at = 0x82157F00
+call = "AttachedCopy"
+regs = ["r11", "r27"]
+
+[[hook]]
+at = 0x82158918
+call = "AttachedCopy"
+regs = ["r11", "r27"]
+
+[[hook]]
 at = 0x821DE4C8         # the eye too far from its place: how far f0, the most f9, seconds since a wall f13, now f14
 call = "EyeOffWall"
 regs = ["f0", "f9", "f13", "f14"]
@@ -249,6 +275,11 @@ sha1 = "e33f7f3aae10b77f7a7be5542ea09fc02636b805"
 0x821DCE64 = 0x821E0444  # SpreadRide
 0x821DE450 = 0x821E1A38  # EyePlace
 0x821DE4C8 = 0x821E1AB8  # EyeOffWall
+0x82166108 = 0x82168E18  # DrawnCopy
+0x821658CC = 0x821685D4  # PlacedCopy
+0x821579D0 = 0x8215A6E0  # AttachedCopy
+0x82157F00 = 0x8215AB90
+0x82158918 = 0x8215B528
 
 [update.data]
 FrontEnd_ScreenW        = 0x414
