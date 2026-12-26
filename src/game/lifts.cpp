@@ -1,9 +1,11 @@
 // Walking on a moving lift: the view stuck, sank and jumped
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <utility>
 
+#include "game/options.h"
 #include "xdk/hle.h"
 
 namespace {
@@ -27,6 +29,7 @@ void StoreFloat(uint32_t at, float value) {
 }
 
 thread_local bool g_view_moves = false;
+std::atomic<uint32_t> g_number{~0u};
 
 struct {
     uint32_t object;  // the player as last replayed
@@ -74,6 +77,8 @@ void LeaveFloor(PPCContext& ctx, uint8_t* base) {
 
 }  // namespace
 
+uint32_t lifts::PlayerNumber() { return g_number; }
+
 // the player's commands replayed for the view: the world r4, the object r5, r7 the whole tick
 PPC_EXTERN_FUNC(__imp__sub_821C9100);
 PPC_FUNC(sub_821C9100) {
@@ -91,6 +96,7 @@ PPC_FUNC(sub_821C9100) {
         g_ride.tick = tick;
     }
     g_ride.object = object;
+    g_number = base[object + 368] << 8 | base[object + 369];
     g_view_moves = true;
     __imp__sub_821C9100(ctx, base);
     g_view_moves = false;

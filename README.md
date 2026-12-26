@@ -55,6 +55,8 @@ Supports Xbox, PlayStation and Switch controllers, with hot plugging and rumble.
 ### General
 - **Title Update #1** - Supported. Place the Title Update package in `assets` and the game is recompiled with it on the next start.
 - **Achievements** - Unlocked as on the console and saved with your profile, with an optional pop-up showing the achievement's picture and name.
+- **Language** - English, French, German, Italian or Spanish text and subtitles, following the system language by default. Applied on the next start.
+- **Fast walking** - Optionally makes walking straight as fast as walking diagonally, which is 41% faster in the original game (off by default, campaign only).
 - **Skip intro** - Start straight at the main menu, skipping the legal screen, warnings and logo videos.
 - **Developer console** - The game's command console works again, with its output restored. Open and close it with **Ctrl + Alt + '** (the key below Esc).
 - **Pause in background** - Optionally pauses the game when the window loses focus.

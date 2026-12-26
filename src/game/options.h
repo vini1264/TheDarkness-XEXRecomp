@@ -17,6 +17,7 @@ extern uint32_t aspect_ratio;  // 0 auto, 1 16:9, 2 16:10, 3 21:9
 extern uint32_t button_icons;  // 0 auto, 1 Xbox, 2 PlayStation
 extern uint32_t subtitle_size;  // percent, 50 to 200
 extern bool subtitle_center;
+extern bool fast_walking;
 
 }  // namespace options
 
@@ -36,6 +37,12 @@ namespace pc_controls {
 void Start(void* hwnd);
 
 }  // namespace pc_controls
+
+namespace lifts {
+
+uint32_t PlayerNumber();  // its object in the world, ~0 before the first view
+
+}  // namespace lifts
 
 namespace frame_time {
 

@@ -363,6 +363,9 @@ void Ui(double fps) {
             ImGui::SetItemTooltip("The game's text and subtitles, from the next start. English when the game doesn't "
                                   "have the system language");
         }
+        changed |= ImGui::Checkbox("Fast walking", &options::fast_walking);
+        ImGui::SetItemTooltip("Walking straight is as fast as walking diagonally, 41%% faster than the game's. "
+                              "Campaign only");
         changed |= ImGui::Checkbox("Skip intro", &options::skip_intro);
         ImGui::SetItemTooltip("Next boot goes straight to the main menu: no legal screen, warnings or logo videos");
         changed |= ImGui::Checkbox("Achievement pop-up", &app::Get().achievement_popup);

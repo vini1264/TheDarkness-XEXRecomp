@@ -22,6 +22,7 @@ const app::GameInfo app::kGame = {
         {"button_icons", nullptr, &options::button_icons},
         {"subtitle_size", nullptr, &options::subtitle_size},
         {"subtitle_center", &options::subtitle_center, nullptr},
+        {"fast_walking", &options::fast_walking, nullptr},
     },
     .load = key_binds::Load,
     .save = nullptr,

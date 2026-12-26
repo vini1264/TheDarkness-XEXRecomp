@@ -162,6 +162,8 @@ const Item kGraphics[] = {
      [](int i) { options::motion_blur = i != 0; }, nullptr},
     {"FOV", "Field of view", 13, [] { return Nearest(kFovs, options::fov); }, [](int i) { options::fov = kFovs[i]; },
      [](int i) -> std::string { return i ? std::to_string(kFovs[i]) : "Game's (70)"; }},
+    {"CUSTOMTEX", "Custom textures", 2, [] { return int(S().custom_textures); },
+     [](int i) { S().custom_textures = i != 0; }, nullptr},
 };
 
 const Item kGame[] = {
@@ -182,6 +184,8 @@ const Item kGame[] = {
          std::snprintf(s, sizeof(s), "%.2f", kSens[i] / 100.0);
          return s;
      }},
+    {"FASTWALK", "Fast walking", 2, [] { return int(options::fast_walking); },
+     [](int i) { options::fast_walking = i != 0; }, nullptr},
     {"BUTTONICONS", "Button icons", 3, [] { return int(std::min<uint32_t>(options::button_icons, 2)); },
      [](int i) { options::button_icons = uint32_t(i); }, [](int i) -> std::string { return kIconNames[i]; }},
     {"SKIPINTRO", "Skip intro", 2, [] { return int(options::skip_intro); },
@@ -196,8 +200,6 @@ const Item kGame[] = {
      [](int i) { S().pause_on_focus_loss = i != 0; }, nullptr},
     {"ACHPOPUP", "Achievement pop-up", 2, [] { return int(S().achievement_popup); },
      [](int i) { S().achievement_popup = i != 0; }, nullptr},
-    {"CUSTOMTEX", "Custom textures", 2, [] { return int(S().custom_textures); },
-     [](int i) { S().custom_textures = i != 0; }, nullptr},
 };
 
 const Item kSubtitles[] = {
