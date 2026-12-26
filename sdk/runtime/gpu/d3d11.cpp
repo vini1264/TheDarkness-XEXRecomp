@@ -636,7 +636,7 @@ private:
     GammaRamp gamma_;
     bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
     bool EnsureOutTargets();
-    void BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h,
+    void BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, float w, float h,
                     ID3D11RenderTargetView* rtv);
     const Pic* HookedFrame(const xenos::TextureFetch& t);
     void DrawFront(const xenos::TextureFetch& t, const Pic* shown, ID3D11RenderTargetView* rtv);
@@ -2808,18 +2808,16 @@ bool D3D11Backend::EnsureOutTargets() {
 }
 
 // the frame over the window at FrameAspect, bars around it
-void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h,
+void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, float w, float h,
                               ID3D11RenderTargetView* rtv) {
-    float aspect = app::FrameAspect();
-    float vw = std::min(float(swap_w_), swap_h_ * aspect);
-    float vh = vw / aspect;
+    FrameBox at = FitFrame(swap_w_, swap_h_);
     PassConstants c;
-    c.rect[2] = float(w);
-    c.rect[3] = float(h);
+    c.rect[2] = ShownSize(w, at.w);
+    c.rect[3] = ShownSize(h, at.h);
     c.opts[0] = 1;
     c.swizzle[0] = swizzle;
     FrameColour(c.mix);
-    D3D11_VIEWPORT vp{(swap_w_ - vw) / 2, (swap_h_ - vh) / 2, vw, vh, 0, 1};
+    D3D11_VIEWPORT vp{at.x, at.y, at.w, at.h, 0, 1};
     RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};
     RunPass(Pass::ResolveFilter, rtv, src, c, vp, sc, &gamma_);
 }
@@ -2864,15 +2862,13 @@ const Pic* D3D11Backend::HookedFrame(const xenos::TextureFetch& t) {
 // the title's front buffer, or what is shown in its place, into rtv
 void D3D11Backend::DrawFront(const xenos::TextureFetch& t, const Pic* shown, ID3D11RenderTargetView* rtv) {
     if (shown) {
-        BlitToSwap(shown->srv.Get(), Swizzle(t), shown->w, shown->h, rtv);
+        BlitToSwap(shown->srv.Get(), Swizzle(t), float(shown->w), float(shown->h), rtv);
         return;
     }
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
     if (resolved != resolved_.end() && resolved->second.srv) {
         Resolved& r = resolved->second;
-        uint32_t w = uint32_t(std::ceil(r.width * r.scale));
-        uint32_t h = uint32_t(std::ceil(r.height * r.scale));
-        BlitToSwap(r.srv.Get(), Swizzle(t), w, h, rtv);
+        BlitToSwap(r.srv.Get(), Swizzle(t), r.width * r.scale, r.height * r.scale, rtv);
     } else if (Texture* tex = EnsureTexture(t)) {
         if (!tex->views[0]) {
             D3D11_SHADER_RESOURCE_VIEW_DESC v{};
@@ -2881,7 +2877,7 @@ void D3D11Backend::DrawFront(const xenos::TextureFetch& t, const Pic* shown, ID3
             v.Texture2D.MipLevels = tex->levels;
             dev_->CreateShaderResourceView(tex->res.Get(), &v, &tex->views[0]);
         }
-        BlitToSwap(tex->views[0].Get(), Swizzle(t), t.width, t.height, rtv);
+        BlitToSwap(tex->views[0].Get(), Swizzle(t), float(t.width), float(t.height), rtv);
     }
 }
 
@@ -2971,6 +2967,7 @@ void D3D11Backend::Present(const uint32_t front[6]) {
         fps_start_ = now;
     }
     if (diag::Perf()) LogPerf();
+    if (t.height) guest_h_ = t.height;
     ApplySettings();
 }
 

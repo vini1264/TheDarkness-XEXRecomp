@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -32,6 +34,22 @@ inline bool HeldResolve(uint32_t w, uint32_t h, const Rect& rect, bool depth) {
 inline float ResolveScale(uint32_t w, uint32_t h, const Rect& rect, bool depth, float scale) {
     if (LookupResolve(w, h)) return 1.0f;
     return scale > 1 && HeldResolve(w, h, rect, depth) ? 1.0f : scale;
+}
+
+struct FrameBox {
+    float x, y, w, h;
+};
+// the frame in a window, on whole pixels so they map 1:1
+inline FrameBox FitFrame(uint32_t w, uint32_t h) {
+    float aspect = app::FrameAspect();
+    float fw = std::ceil((std::min)(float(w), h * aspect) - 0.01f);
+    float fh = std::ceil((std::min)(float(h), w / aspect) - 0.01f);
+    return {std::floor((w - fw) / 2), std::floor((h - fh) / 2), fw, fh};
+}
+// the pixels a scaled size covers, one over the box is cut
+inline float ShownSize(float size, float box) {
+    size = std::round(size);
+    return size == box + 1 ? box : size;
 }
 
 // enabled stencil, or a depth compare that can fail

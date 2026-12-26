@@ -1021,8 +1021,8 @@ private:
     }
     bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
     bool EnsureOutTargets();
-    void BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt, UINT mapping, uint32_t w,
-                    uint32_t h, DXGI_FORMAT rtv);
+    void BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt, UINT mapping, float w,
+                    float h, DXGI_FORMAT rtv);
     const Pic* HookedFrame(const xenos::TextureFetch& t);
     void DrawFront(const xenos::TextureFetch& t, const Pic* shown, DXGI_FORMAT rtv);
     void RenderUi();
@@ -4604,12 +4604,10 @@ bool D3D12Backend::EnsureOutTargets() {
 
 // the frame over the window at FrameAspect, bars around it
 void D3D12Backend::BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state, DXGI_FORMAT fmt, UINT mapping,
-                              uint32_t w, uint32_t h, DXGI_FORMAT rtv) {
+                              float w, float h, DXGI_FORMAT rtv) {
     ID3D12PipelineState* pso = EnsureResolvePipeline(rtv, false, true);
     if (!pso) return;
-    float aspect = app::FrameAspect();
-    float vw = std::min(float(swap_w_), swap_h_ * aspect);
-    float vh = vw / aspect;
+    FrameBox at = FitFrame(swap_w_, swap_h_);
     uint32_t views = AllocViews(kPsTextures);
     NullViews(views + 1, kPsTextures - 1);
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
@@ -4619,7 +4617,7 @@ void D3D12Backend::BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state,
     v.Texture2D.MipLevels = 1;
     Transition(src, state, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     dev_->CreateShaderResourceView(src, &v, ViewCpu(views));
-    float cb[24 + 256 * 4] = {0, 0, float(w), float(h), 1};
+    float cb[24 + 256 * 4] = {0, 0, ShownSize(w, at.w), ShownSize(h, at.h), 1};
     FrameColour(cb + 12);
     if (gamma_[255 * 4] != 0) {
         std::memcpy(cb + 24, gamma_, sizeof(gamma_));
@@ -4627,7 +4625,7 @@ void D3D12Backend::BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state,
         for (uint32_t i = 0; i < 256; i++) cb[24 + i * 4] = cb[25 + i * 4] = cb[26 + i * 4] = float(i) / 255;
     }
     D3D12_GPU_VIRTUAL_ADDRESS addr = UploadConstants(cb, sizeof(cb));
-    D3D12_VIEWPORT vp{(swap_w_ - vw) / 2, (swap_h_ - vh) / 2, vw, vh, 0, 1};
+    D3D12_VIEWPORT vp{at.x, at.y, at.w, at.h, 0, 1};
     D3D12_RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};
     L().cl->RSSetViewports(1, &vp);
     L().cl->RSSetScissorRects(1, &sc);
@@ -4663,16 +4661,16 @@ const Pic* D3D12Backend::HookedFrame(const xenos::TextureFetch& t) {
 // the front buffer or its stand-in
 void D3D12Backend::DrawFront(const xenos::TextureFetch& t, const Pic* shown, DXGI_FORMAT rtv) {
     if (shown) {
-        BlitToSwap(shown->res, *shown->state, shown->read, ComponentMapping(t), shown->w, shown->h, rtv);
+        BlitToSwap(shown->res, *shown->state, shown->read, ComponentMapping(t), float(shown->w), float(shown->h), rtv);
         return;
     }
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
     if (resolved != resolved_.end()) {
         Resolved& r = resolved->second;
-        BlitToSwap(r.res.Get(), r.state, r.format, ComponentMapping(t), uint32_t(std::ceil(r.width * r.scale)),
-                   uint32_t(std::ceil(r.height * r.scale)), rtv);
+        BlitToSwap(r.res.Get(), r.state, r.format, ComponentMapping(t), r.width * r.scale,
+                   r.height * r.scale, rtv);
     } else if (Texture* tex = EnsureTexture(t)) {
-        BlitToSwap(tex->res.Get(), tex->state, tex->format, ComponentMapping(t), t.width, t.height, rtv);
+        BlitToSwap(tex->res.Get(), tex->state, tex->format, ComponentMapping(t), float(t.width), float(t.height), rtv);
     }
 }
 
@@ -4783,6 +4781,7 @@ void D3D12Backend::Present(const uint32_t front[6]) {
     }
     if (diag::Perf()) LogPerf();
     bool remade = false;
+    if (t.height) guest_h_ = t.height;
     if (float scale = app::RenderScale(guest_h_); scale != scale_) {
         Submit(true);
         DropTargets();

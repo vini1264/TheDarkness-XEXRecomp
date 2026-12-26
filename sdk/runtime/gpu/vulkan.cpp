@@ -1054,7 +1054,7 @@ private:
     void PickSwapFormat();
     bool EnsureOutTargets();
     bool Acquire(uint32_t& index);
-    void BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, Image& dst);
+    void BlitToSwap(VkImageView src, uint32_t swizzle, float w, float h, Image& dst);
     const Pic* HookedFrame(const xenos::TextureFetch& t);
     void DrawFront(const xenos::TextureFetch& t, const Pic* shown, Image& dst);
     void ClearSwapImage(Image& bb, float alpha = 1);
@@ -4772,17 +4772,15 @@ bool VulkanBackend::EnsureOutTargets() {
 }
 
 // the frame over dst at FrameAspect, bars around it
-void VulkanBackend::BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, Image& dst) {
-    float aspect = app::FrameAspect();
-    float vw = std::min(float(swap_w_), swap_h_ * aspect);
-    float vh = vw / aspect;
+void VulkanBackend::BlitToSwap(VkImageView src, uint32_t swizzle, float w, float h, Image& dst) {
+    FrameBox at = FitFrame(swap_w_, swap_h_);
     PassConstants c;
-    c.rect[2] = float(w);
-    c.rect[3] = float(h);
+    c.rect[2] = ShownSize(w, at.w);
+    c.rect[3] = ShownSize(h, at.h);
     c.opts[0] = 1;
     c.swizzle[0] = swizzle;
     FrameColour(c.mix);
-    VkViewport vp{(swap_w_ - vw) / 2, (swap_h_ - vh) / 2, vw, vh, 0, 1};
+    VkViewport vp{at.x, at.y, at.w, at.h, 0, 1};
     RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};
     RunPass(Pass::ResolveFilter, dst, dst.attach, dst.format, src, c, vp, sc, 1, 0, &gamma_);
 }
@@ -4818,18 +4816,18 @@ const Pic* VulkanBackend::HookedFrame(const xenos::TextureFetch& t) {
 void VulkanBackend::DrawFront(const xenos::TextureFetch& t, const Pic* shown, Image& dst) {
     if (shown) {
         Transition(*shown->img, kReadOnly);
-        BlitToSwap(shown->view, Swizzle(t), shown->w, shown->h, dst);
+        BlitToSwap(shown->view, Swizzle(t), float(shown->w), float(shown->h), dst);
         return;
     }
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
     if (resolved != resolved_.end() && resolved->second.img.image) {
         Resolved& r = resolved->second;
-        uint32_t w = uint32_t(std::ceil(r.width * r.scale));
-        uint32_t h = uint32_t(std::ceil(r.height * r.scale));
         Transition(r.img, kReadOnly);
-        BlitToSwap(View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), w, h, dst);
+        BlitToSwap(View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t),
+                   r.width * r.scale, r.height * r.scale, dst);
     } else if (Texture* tex = EnsureTexture(t)) {
-        BlitToSwap(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), t.width, t.height, dst);
+        BlitToSwap(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t),
+                   float(t.width), float(t.height), dst);
     }
 }
 
@@ -4961,6 +4959,7 @@ void VulkanBackend::Present(const uint32_t front[6]) {
     if (diag::Perf()) LogPerf();
     // new pipelines reach the cache within a minute
     if (pipelines_made_ != pipelines_saved_ && now - cache_saved_ > std::chrono::seconds(60)) SavePipelineCache(false);
+    if (t.height) guest_h_ = t.height;
     ApplySettings();
 }
 

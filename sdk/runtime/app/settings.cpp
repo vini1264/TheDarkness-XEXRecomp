@@ -364,13 +364,20 @@ Mode CachedOutput() {
 }
 
 float RenderScale(uint32_t guest_height) {
-    float h = CachedOutput().height * (Get().render_percent / 100.0f);
     if (!guest_height) return 1.0f;
-    float scale = h / guest_height;
-    // whole numbers over 1: fractional scales broke lookup textures
-    if (scale >= 0.99f || Get().render_percent >= 100) return std::max(1.0f, std::floor(scale + 0.01f));
+    Mode out = CachedOutput();
+    uint32_t percent = Get().render_percent;
+    double lines = out.height;
+    double fitted = double(out.width) / FrameAspect();
+    // under a line of difference is cut instead of a bar
+    lines = std::abs(fitted - lines) < 1 ? std::max(fitted, lines) : std::min(fitted, lines);
+    if (std::abs(lines - std::round(lines)) < 0.01) lines = std::round(lines);
+    double scale = lines * percent / 100 / guest_height;
+    if (percent >= 100) scale = std::max(scale, 1.0);
+    // rounded down: ceil(size * scale) must not gain a pixel
+    if (percent == 100) return float(std::floor(scale * 65536) / 65536);
     // 1/80 steps keep 1280x720 whole
-    return std::floor(std::max(scale, 0.25f) * 80) / 80;
+    return float(std::floor(std::max(scale, 0.25) * 80 + 0.001) / 80);
 }
 
 uint32_t ResolveLanguage(uint32_t setting) {
