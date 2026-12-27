@@ -687,9 +687,7 @@ float4 resolve(O i) : SV_Target {
     for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
     c /= opts.x;
 #elif FILTER
-    float2 size;
-    img.GetDimensions(size.x, size.y);
-    float4 c = img.SampleLevel(ls, i.uv / size, 0);
+    float4 c = Shown(img, ls, i.uv);
 #else
     float4 c = img.Load(int3(at, 0));
 #endif
@@ -3088,7 +3086,7 @@ VkPipeline VulkanBackend::EnsurePass(Pass p, VkFormat format, uint32_t samples) 
     if (!added) return it->second;
     static const char* const kEntries[] = {"resolve", "resolve", "resolve", "blit", "hdr10"};
     std::string defs = std::string("#define MS ") + (p == Pass::ResolveMs ? "1" : "0") + "\n#define FILTER " +
-                       (p == Pass::ResolveFilter ? "1" : "0") + "\n";
+                       (p == Pass::ResolveFilter ? "1" : "0") + "\n" + (p == Pass::ResolveFilter ? kShownHlsl : "");
     std::string body = p == Pass::Hdr10 ? std::string(kHdr10Hlsl) : defs + kPassHlsl;
     std::string vs = PassSource(body.c_str(), "vs");
     std::string ps = PassSource(body.c_str(), kEntries[size_t(p)]);

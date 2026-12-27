@@ -398,9 +398,7 @@ float4 resolve(O i) : SV_Target {
     for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
     c /= opts.x;
 #elif FILTER
-    float2 size;
-    img.GetDimensions(size.x, size.y);
-    float4 c = img.SampleLevel(ls, i.uv / size, 0);
+    float4 c = Shown(img, ls, i.uv);
 #else
     float4 c = img.Load(int3(at, 0));
 #endif
@@ -1433,7 +1431,7 @@ bool D3D11Backend::EnsurePass(Pass p) {
     static const char* const kEntries[] = {"resolve", "resolve", "resolve", "blit", "clear_depth"};
     bool ms = p == Pass::ResolveMs;
     std::string defs = std::string("#define MS ") + (ms ? "1" : "0") + "\n#define FILTER " +
-                       (p == Pass::ResolveFilter ? "1" : "0") + "\n";
+                       (p == Pass::ResolveFilter ? "1" : "0") + "\n" + (p == Pass::ResolveFilter ? kShownHlsl : "");
     std::vector<uint8_t> code;
     if (!pass_vs_) {
         if (!CompileHlsl(defs + "#define vs main\n" + kPassHlsl, L"vs_5_0", code, ShaderTarget::Dxbc)) return false;

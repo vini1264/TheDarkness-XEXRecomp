@@ -51,6 +51,30 @@ inline float ShownSize(float size, float box) {
     size = std::round(size);
     return size == box + 1 ? box : size;
 }
+// averages the whole pixel: linear filtering reads only 2x2 texels
+inline constexpr const char* kShownHlsl = R"(
+float4 Shown(Texture2D<float4> img, SamplerState ls, float2 uv) {
+    float2 size;
+    img.GetDimensions(size.x, size.y);
+    float2 span = abs(float2(ddx(uv.x), ddy(uv.y)));
+    if (max(span.x, span.y) < 1.001) return img.SampleLevel(ls, uv / size, 0);
+    span = max(span, 1);
+    float2 from = uv - span / 2;
+    float2 to = uv + span / 2;
+    int2 first = int2(floor(from + 0.001));
+    int2 end = int2(ceil(to - 0.001));
+    float4 sum = 0;
+    float area = 0;
+    for (int y = first.y; y < end.y; y++) {
+        for (int x = first.x; x < end.x; x++) {
+            float2 part = min(to, float2(x, y) + 1) - max(from, float2(x, y));
+            sum += img.Load(int3(clamp(int2(x, y), 0, int2(size) - 1), 0)) * part.x * part.y;
+            area += part.x * part.y;
+        }
+    }
+    return sum / area;
+}
+)";
 
 // enabled stencil, or a depth compare that can fail
 inline bool DepthTested(uint32_t depth_control) {

@@ -658,9 +658,7 @@ float4 ps(O i) : SV_Target {
     for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
     c /= opts.x;
 #elif FILTER
-    float2 size;
-    img.GetDimensions(size.x, size.y);
-    float4 c = img.SampleLevel(ls, i.uv / size, 0);
+    float4 c = Shown(img, ls, i.uv);
     float3 at8 = saturate(c.rgb) * 255;
     uint3 lo = uint3(at8);
     uint3 hi = min(lo + 1, 255);
@@ -2350,7 +2348,7 @@ ID3D12PipelineState* D3D12Backend::EnsureResolvePipeline(DXGI_FORMAT rtv, bool m
     auto& pso = resolve_pipelines_[key];
     if (pso) return pso.Get();
     std::string src = std::string("#define MS ") + (ms ? "1" : "0") + "\n#define FILTER " + (filter ? "1" : "0") + "\n" +
-                      kResolveHlsl;
+                      (filter ? kShownHlsl : "") + kResolveHlsl;
     std::vector<uint8_t> vs;
     std::vector<uint8_t> ps;
     if (!CompileHlsl("#define vs main\n" + src, L"vs_6_0", vs)) return nullptr;
