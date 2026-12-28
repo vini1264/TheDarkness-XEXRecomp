@@ -38,6 +38,15 @@ void Start(void* hwnd);
 
 }  // namespace pc_controls
 
+namespace menu_options {
+
+uint32_t At(uint32_t window, double x, double y);  // the option under a menu point, 0 none
+bool Focused(uint32_t window);
+bool Aim(uint8_t* base, uint32_t window, uint32_t option, double x);  // for the next click, true when it changed
+bool Drags(uint8_t* base, uint32_t window, uint32_t option);  // a slider
+
+}  // namespace menu_options
+
 namespace lifts {
 
 uint32_t PlayerNumber();  // its object in the world, ~0 before the first view

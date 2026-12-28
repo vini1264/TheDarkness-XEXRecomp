@@ -160,6 +160,14 @@ float WindowAspect() {
 
 bool CursorShown() { return g_shown; }
 
+void CenterCursor() {
+    HWND hwnd = g_hwnd;
+    RECT r;
+    if (!g_held || !hwnd || !GetClientRect(hwnd, &r)) return;
+    POINT p{r.right / 2, r.bottom / 2};
+    if (ClientToScreen(hwnd, &p)) SetCursorPos(p.x, p.y);
+}
+
 bool CursorInWindow(float& x, float& y) {
     HWND hwnd = g_hwnd;
     if (!hwnd) return false;

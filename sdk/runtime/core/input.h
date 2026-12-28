@@ -76,6 +76,7 @@ bool MouseHeld();
 // cursor shown and free, input still to the game
 void ShowCursor(bool show);
 bool CursorShown();
+void CenterCursor();
 // 0..1 in the client area
 bool CursorInWindow(float& x, float& y);
 float WindowAspect();  // 0 without a window

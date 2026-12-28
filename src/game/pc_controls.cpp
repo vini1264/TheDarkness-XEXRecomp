@@ -44,6 +44,8 @@ void MenuPoint(float x, float y, double& mx, double& my) {
     mx = std::clamp(320.0 + (x - 0.5) / width * 640.0, 0.0, 640.0);
     my = std::clamp((y - kTop) / kHeight * 480.0, 0.0, 480.0);
 }
+// the cube's face is a square, 640 by 480 of its units
+double FaceX(double mx) { return std::clamp(320.0 + (mx - 320.0) * 4 / 3, 0.0, 640.0); }
 float g_cursor_x = -1, g_cursor_y = -1;  // 0..1, last position sent
 
 // cursor in the 16:9 box
@@ -210,6 +212,31 @@ uint16_t ScreenshotKey() {
     return key_binds::Ready() ? key_binds::Key(action) : key_binds::DefaultKey(action);
 }
 
+struct Arrow {
+    uint32_t scan, gui;  // the menus' own code follows the key
+};
+
+// WASD in the menus, 0 for other keys
+Arrow ArrowOf(uint32_t scan) {
+    switch (scan) {
+        case 0x11: return {kUp, 0xE0};
+        case 0x1E: return {kLeft, 0xE2};
+        case 0x1F: return {kDown, 0xE1};
+        case 0x20: return {kRight, 0xE3};
+    }
+    return {};
+}
+
+bool TakesKeys(uint32_t window) {
+    uint32_t vtable = kernel::R32(window);
+    return vtable == SYM_Window_ButtonConfig || vtable == SYM_Window_TextInput;
+}
+
+constexpr double kMenuGap = 0.5;  // seconds, more than between two screens
+double g_menu_seen = 0;
+uint32_t g_drag = 0;  // the slider held
+uint32_t g_drag_window = 0;
+
 uint32_t ScanOf(uint16_t key) {
     if (key >= input::kMouseLeft && key <= input::kMouse5) return kMouseButton + (key - input::kMouseLeft);
     if (key == input::kWheelUp || key == input::kWheelDown) return kWheelUp + (key - input::kWheelUp);
@@ -234,10 +261,33 @@ PPC_FUNC(sub_82795078) {
     uint32_t id = uint32_t(port);
     // menus: cursor drives the front end, no look
     uint32_t front_end = g_front_end;
-    bool menu = front_end && kernel::R32(front_end + kMenuWindow) && input::MouseHeld();
+    uint32_t window = front_end ? kernel::R32(front_end + kMenuWindow) : 0;
+    bool menu = window && input::MouseHeld();
+    if (window) {
+        double now = input::HostTime();
+        bool opened = now - g_menu_seen > kMenuGap;
+        if (menu || !opened) g_menu_seen = now;
+        if (menu && opened && key_glyphs::Keyboard()) {
+            input::CenterCursor();
+            input::CursorInWindow(g_cursor_x, g_cursor_y);  // the first row keeps the focus until the mouse moves
+        }
+    }
+    if (window != g_drag_window) g_drag = 0;
+    uint32_t w = menu ? kernel::R32(front_end + SYM_FrontEnd_ScreenW) : 0;
+    uint32_t h = menu ? kernel::R32(front_end + SYM_FrontEnd_ScreenH) : 0;
+    int tab = menu ? TabOf(window) : kNoTab;
+    uint32_t list = menu && IsList(window) ? window : 0;
+    bool face = tab == kNoTab && !list;
+    auto hover = [&](double mx, double my) {
+        if (face) mx = FaceX(mx);
+        mx *= double(h) / 768.0;  // to the menus' units (measured at 720)
+        my *= double(h) / 576.0;
+        kernel::W32(front_end + SYM_FrontEnd_CursorX, uint32_t(std::lround(std::min(mx, double(w)))));
+        kernel::W32(front_end + SYM_FrontEnd_CursorY, uint32_t(std::lround(std::min(my, double(h)))));
+        KeyDown(ctx, base, context, id, kMouseMove, 0);
+    };
     if (menu) {
         float x, y;
-        uint32_t w = kernel::R32(front_end + SYM_FrontEnd_ScreenW), h = kernel::R32(front_end + SYM_FrontEnd_ScreenH);
         bool in = input::CursorInWindow(x, y);
         // keep controller focus until the mouse moves
         if (in && g_cursor_x < 0 && !key_glyphs::Keyboard()) {
@@ -250,14 +300,9 @@ PPC_FUNC(sub_82795078) {
             g_cursor_y = y;
             double mx, my;
             MenuPoint(x, y, mx, my);
-            mx *= double(h) / 768.0;  // to the menus' units (measured at 720)
-            my *= double(h) / 576.0;
-            kernel::W32(front_end + SYM_FrontEnd_CursorX, uint32_t(std::lround(std::min(mx, double(w)))));
-            kernel::W32(front_end + SYM_FrontEnd_CursorY, uint32_t(std::lround(std::min(my, double(h)))));
-            KeyDown(ctx, base, context, id, kMouseMove, 0);  // hover only
-            uint32_t window = kernel::R32(front_end + kMenuWindow);
-            if (IsList(window)) {
-                MenuPoint(x, y, mx, my);
+            if (!g_drag) hover(mx, my);
+            else if (menu_options::Aim(base, window, g_drag, FaceX(mx))) Press(ctx, base, context, id, kMouseButton);
+            if (list) {
                 ListPlace at = ListAt(window, mx, my);
                 if (!at.arrows) ListChoose(ctx, base, context, id, window, at.item);
             }
@@ -265,8 +310,6 @@ PPC_FUNC(sub_82795078) {
     } else {
         g_cursor_x = g_cursor_y = -1;
     }
-    int tab = menu ? TabOf(kernel::R32(front_end + kMenuWindow)) : kNoTab;
-    uint32_t list = menu && IsList(kernel::R32(front_end + kMenuWindow)) ? kernel::R32(front_end + kMenuWindow) : 0;
     if (!list || (g_list_wait > 0 && --g_list_wait == 0)) g_list_target = -1;
     if (tab == kNoTab || tab == g_tab_target) {
         g_tab_target = kNoTab;
@@ -310,6 +353,25 @@ PPC_FUNC(sub_82795078) {
             if (e.down) Press(ctx, base, context, id, e.key == input::kWheelUp ? kUp : kDown);
             continue;
         }
+        if (e.key == input::kMouseLeft && !e.down) g_drag = 0;
+        if (menu && e.down && face) {
+            double mx, my;
+            MenuPoint(g_cursor_x, g_cursor_y, mx, my);
+            double face_x = FaceX(mx);
+            uint32_t option = menu_options::At(window, face_x, my);
+            if (option && (e.key == input::kWheelUp || e.key == input::kWheelDown)) {
+                Press(ctx, base, context, id, e.key == input::kWheelUp ? kRight : kLeft);
+                continue;
+            }
+            if (option && e.key == input::kMouseLeft) {
+                menu_options::Aim(base, window, option, face_x);
+                hover(mx, my);
+                Press(ctx, base, context, id, kMouseButton);
+                g_drag = menu_options::Drags(base, window, option) ? option : 0;
+                g_drag_window = window;
+                continue;
+            }
+        }
         if (tab != kNoTab && tab != kMap && (e.key == input::kWheelUp || e.key == input::kWheelDown)) {
             if (e.down) Press(ctx, base, context, id, e.key == input::kWheelUp ? kUp : kDown);
             continue;
@@ -323,6 +385,8 @@ PPC_FUNC(sub_82795078) {
             KeyUp(ctx, base, context, id, kEsc);
             continue;
         }
+        // beside the options: not a click on the last one lit
+        if (menu && e.down && e.key == input::kMouseLeft && menu_options::Focused(window)) continue;
         if (e.down) KeyDown(ctx, base, context, id, scan, e.unicode);
         if (!e.down || scan >= kWheelUp) KeyUp(ctx, base, context, id, scan);  // wheel notches release at once
     }
@@ -345,8 +409,34 @@ PPC_FUNC(sub_82795078) {
 
 PPC_EXTERN_FUNC(__imp__sub_82367F98);
 PPC_FUNC(sub_82367F98) {
-    g_front_end = uint32_t(ctx.r[3]);
-    __imp__sub_82367F98(ctx, base);
+    constexpr uint32_t kKey = 0x1FF, kReleased = 0x8000, kCharacter = 0x18;
+    static uint32_t arrows = 0;  // keys pressed as arrows, released as them too
+    uint32_t front_end = uint32_t(ctx.r[3]), event = uint32_t(ctx.r[4]);
+    g_front_end = front_end;
+    uint32_t key = kernel::R32(event + 4), character = kernel::R32(event + kCharacter);
+    uint32_t bit = 1u << (key & 31);
+    Arrow arrow = ArrowOf(key & kKey);
+    uint32_t window = kernel::R32(front_end + kMenuWindow);
+    bool down = !(key & kReleased);
+    if (arrow.scan && down && window && !TakesKeys(window)) arrows |= bit;
+    if (!arrow.scan || !(arrows & bit)) {
+        __imp__sub_82367F98(ctx, base);
+        return;
+    }
+    if (!down) arrows &= ~bit;
+    PPCContext saved = ctx;
+    auto send = [&](uint32_t as) {
+        ctx = saved;
+        kernel::W32(event + 4, (key & ~kKey) | as);
+        kernel::W32(event + kCharacter, 0);
+        __imp__sub_82367F98(ctx, base);
+        return ctx.r[3];
+    };
+    uint64_t handled = send(arrow.scan);
+    if (down) handled |= send(arrow.gui);
+    ctx.r[3] = handled;
+    kernel::W32(event + 4, key);
+    kernel::W32(event + kCharacter, character);
 }
 
 // Player look: pending mouse turn added

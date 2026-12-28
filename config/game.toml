@@ -75,6 +75,10 @@ Window_Darkness         = 0x8207BFE0
 Window_SaveGames        = 0x820791E0  # Checkpoints' list (select_savegame)
 Window_Extras           = 0x82079490  # Extra Content's list
 Extras_List             = 0x1390      # Extra Content's items, in the object at its +1158
+Window_ButtonConfig     = 0x82078C70  # the Keyboard screen, waiting for keys
+Window_TextInput        = 0x82078F30
+Window_OptionButton     = 0x82074990  # an option's value, and its slider
+Window_OptionMeter      = 0x82074368
 # keys, glyphs and texts
 Binds_Reset             = 0x820E9D50  # every binding made again from the options registry
 Registry_SetInt         = 0x8275D498  # (registry, path, value, type)
@@ -154,6 +158,11 @@ on_true = 0x8222E2C0
 at = 0x8237D9E4         # the cube menus' 2D, its layout centred by the viewport's size: the 16:9 box's (aspect.cpp)
 call = "BoxCubeLayout"
 regs = ["r1"]
+
+[[hook]]
+at = 0x823991E4         # a click on an option: its place on it, 0 to 1, in f0 (menu_options.cpp)
+call = "OptionClick"
+regs = ["r1", "r21", "f0"]
 
 # the console's writes, left as their lock taken and let go (console_out.cpp): just after the lock
 [[hook]]
