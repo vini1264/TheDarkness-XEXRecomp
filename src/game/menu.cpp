@@ -205,7 +205,7 @@ bool RuntimeSettings() {
         static const char* const kMsaaNames[] = {"Off", "2x", "4x", "8x"};
         changed |= ValueCombo("MSAA", s.msaa, kMsaa, kMsaaNames, false);
         static const uint32_t kAniso[] = {0, 2, 4, 8, 16};
-        static const char* const kAnisoNames[] = {"As the game asks", "2x", "4x", "8x", "16x"};
+        static const char* const kAnisoNames[] = {"Off", "2x", "4x", "8x", "16x"};
         changed |= ValueCombo("Anisotropic filtering", s.aniso, kAniso, kAnisoNames, false);
         changed |= ImGui::Checkbox("Build shaders in the background", &s.async_shaders);
         ImGui::SetItemTooltip("A draw whose shaders are still being built is skipped instead of waited for");

@@ -52,7 +52,7 @@ struct Settings {
     bool vsync = true;
     bool hdr_output = false;         // HDR10 on a display with Windows HDR on
     Renderer renderer = DefaultRenderer();  // falls back to the others on failure
-    uint32_t aniso = 0;              // 0 off
+    uint32_t aniso = 16;             // 0 off
     uint32_t msaa = 0;               // 0 off
     bool async_shaders = true;       // settings file only
     bool frame_log = false;  // logs/frametimes.csv, settings file only

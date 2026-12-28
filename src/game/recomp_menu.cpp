@@ -155,7 +155,7 @@ const Item kGraphics[] = {
      [](int i) -> std::string { return i ? std::to_string(kMsaa[i]) + "x" : "Off"; }},
     {"ANISO", "Anisotropy", 5, [] { return IndexOf(kAniso, S().aniso); },
      [](int i) { S().aniso = kAniso[i]; },
-     [](int i) -> std::string { return i ? std::to_string(kAniso[i]) + "x" : "Game's"; }},
+     [](int i) -> std::string { return i ? std::to_string(kAniso[i]) + "x" : "Off"; }},
     {"ASYNCSHADERS", "Background shaders", 2, [] { return int(S().async_shaders); },
      [](int i) { S().async_shaders = i != 0; }, nullptr},
     {"MOTIONBLUR", "Motion blur", 2, [] { return int(options::motion_blur); },
