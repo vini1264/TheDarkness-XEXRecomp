@@ -441,7 +441,7 @@ struct PipelineKey {
 };
 
 // cache/pipelines.bin: header, then record + DXIL per pipeline
-constexpr uint32_t kPipelineCacheMagic = 0x33505358;
+constexpr uint32_t kPipelineCacheMagic = 0x34505358;
 struct PipelineRecord {
     PipelineKey key;
     uint32_t vs_size = 0;

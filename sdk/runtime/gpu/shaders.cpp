@@ -324,7 +324,8 @@ const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, 
     // most of a shadow's taps skip the rest
     [branch] if (depth && !aligned) return (floor(uv * size / s + 1.0 / 1024) * s + 0.5 + q) / size;
     float2 at = floor(g_pixel) - q;
-    float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
+    // s is 1 for half pixel centres: host texels line up already
+    float2 sub = s == 1 ? 0 : at - round(at * g_vpos_scale) / g_vpos_scale;
     float2 back = dx * sub.x + dy * sub.y;
     float2 title = floor((uv - back) * size / s + 1.0 / 1024);
     return (title * s + 0.5 + q) / size + back;
