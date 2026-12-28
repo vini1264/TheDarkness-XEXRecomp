@@ -308,12 +308,16 @@ bool CodeGen::EmitVector(const Insn& i) {
     for (const VecOp& o : kVecOps)
         if (o.op == i.op) {
             bool wide = o.form == Form::Std128;
-            uint32_t vd = wide ? i.Vd128() : i.Rt();
-            Line(Fmt("\t%s = %s;", Vw(vd).c_str(), VecExpr(i, o.expr, wide).c_str()));
+            std::string joined;
+            if (o.op == Op::vor || o.op == Op::vor128)
+                joined = JoinedLoad(wide ? i.Va128() : i.Ra(), wide ? i.Vb128() : i.Rb());
+            std::string expr = VecExpr(i, o.expr, wide);
+            std::string d = Vw(wide ? i.Vd128() : i.Rt());
+            Line(Fmt("\t%s = %s;", d.c_str(), joined.empty() ? expr.c_str() : joined.c_str()));
             bool record = (o.rec == Rec::Std || o.rec == Rec::StdBounds) ? (i.word & 0x400) : (i.word & 0x40);
             bool bounds = o.rec == Rec::StdBounds || o.rec == Rec::V128Bounds;
             if (o.rec != Rec::None && record)
-                Line(Fmt("\t%s = ppc_vcr6%s(%s);", Crw(6).c_str(), bounds ? "_bounds" : "", V(vd).c_str()));
+                Line(Fmt("\t%s = ppc_vcr6%s(%s);", Crw(6).c_str(), bounds ? "_bounds" : "", d.c_str()));
             return true;
         }
     return EmitVectorPermute(i);
@@ -329,8 +333,29 @@ void CodeGen::EmitVectorAccess(const Insn& i, const char* expr, bool store, bool
         else if (*p == 'S') out += V(vs);
         else out += *p;
     }
-    if (store) Line("\t" + out + ";");
-    else Line(Fmt("\t%s = %s;", Vw(vs).c_str(), out.c_str()));
+    if (store) {
+        Line("\t" + out + ";");
+        return;
+    }
+    bool left = i.op == Op::lvlx || i.op == Op::lvlxl || i.op == Op::lvlx128 || i.op == Op::lvlxl128;
+    bool right = i.op == Op::lvrx || i.op == Op::lvrxl || i.op == Op::lvrx128 || i.op == Op::lvrxl128;
+    if (!left && !right) {
+        Line(Fmt("\t%s = %s;", Vw(vs).c_str(), out.c_str()));
+        return;
+    }
+    Line(Fmt("\tea_%08X = %s;", i.addr, ea.c_str()));
+    Line(Fmt("\t%s = %s(base, ea_%08X);", Vw(vs).c_str(), left ? "ppc_lvlx" : "ppc_lvrx", i.addr));
+    half_loads_.insert(i.addr);
+    halves_[vs] = {left, i.addr};
+}
+
+// one load for the vor of two halves, "" for any other vor
+std::string CodeGen::JoinedLoad(uint32_t a, uint32_t b) const {
+    auto left = halves_.find(a);
+    auto right = halves_.find(b);
+    if (left == halves_.end() || right == halves_.end() || left->second.left == right->second.left) return "";
+    if (!left->second.left) std::swap(left, right);
+    return Fmt("ppc_joined(base, ea_%08X, ea_%08X, v%u, v%u)", left->second.at, right->second.at, a, b);
 }
 
 // constant-lane shuffles

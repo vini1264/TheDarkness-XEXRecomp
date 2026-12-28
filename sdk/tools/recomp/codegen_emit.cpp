@@ -25,6 +25,13 @@ bool EndsPath(const Insn& i) {
     }
 }
 
+// std of an argument register to its home slot
+bool HomesArgument(const Insn& i) {
+    constexpr int32_t kFirstHome = 16;
+    return i.op == Op::std && i.Ra() == 1 && i.Rt() > 3 && i.Rt() <= 10 &&
+           i.Ds() == kFirstHome + 8 * (int32_t(i.Rt()) - 3);
+}
+
 bool IsHelper(Kind k) { return k != Kind::Code && k != Kind::Import; }
 
 }  // namespace
@@ -96,8 +103,10 @@ void CodeGen::Line(std::string s) {
     bool call = always && s.find("PPC_RELOAD;") != std::string::npos;
     bool every = sync_.all || !reachable_;
     const RegSet* touched = callee_ ? &summaries_.at(callee_).touched : hook_regs_;
+    RegSet stored = touched ? Both(sync_.dirty, *touched) : sync_.dirty;
+    if (keep_) stored = Both(stored, *keep_);
     if (!every && s.find(kSpill) != std::string::npos) {
-        std::string stores = RegisterBlock(touched ? Both(sync_.dirty, *touched) : sync_.dirty, true);
+        std::string stores = RegisterBlock(stored, true);
         if (!stores.empty()) stores.erase(0, 1);
         for (size_t at = s.find(kSpill); at != std::string::npos; at = s.find(kSpill, at + stores.size())) {
             size_t drop = stores.empty() && at + kSpill.size() < s.size() ? kSpill.size() + 1 : kSpill.size();
@@ -105,110 +114,158 @@ void CodeGen::Line(std::string s) {
         }
     }
     if (call && !conditional_) sync_ = {};
-    if (touched && !conditional_) sync_.dirty = Without(sync_.dirty, *touched);
+    if (touched && !conditional_) {
+        sync_.dirty = Without(sync_.dirty, stored);
+        if (callee_) sync_.dirty = Without(sync_.dirty, summaries_.at(callee_).written);
+    }
     body_ += s;
     body_ += '\n';
 }
 
-void CodeGen::Flow(uint32_t label) {
+void CodeGen::Leave(const std::string& line, const RegSet& keep) {
+    if (!summarizing_) keep_ = &keep;
+    Line(line);
+    keep_ = nullptr;
+}
+
+void CodeGen::Reach(uint32_t label) {
+    step_.jumps.push_back(label);
     if (reachable_) Merge(label_out_[label], sync_);
 }
 
 void CodeGen::EnterLabel(uint32_t label) {
-    Flow(label);
+    if (reachable_) Merge(label_out_[label], sync_);
+    halves_.clear();
     auto in = label_in_.find(label);
     // unreached labels get every store
     sync_ = in != label_in_.end() ? in->second : Sync{!first_pass_, {}};
     // only loops take another pass
     if (auto out = label_out_.find(label); out != label_out_.end()) Merge(sync_, out->second);
     reachable_ = true;
+    if (!summarizing_) return;
+    Flow& flow = flows_[entry_];
+    flow.labels[label] = flow.steps.size();
+    flow.steps.emplace_back();
 }
 
 std::string CodeGen::R(uint32_t n) {
     used_.gpr.set(n);
+    step_.read.gpr.set(n);
     return Fmt("r%u", n);
 }
 std::string CodeGen::Rw(uint32_t n) {
+    used_.gpr.set(n);
     written_.gpr.set(n);
+    step_.wrote.gpr.set(n);
     sync_.dirty.gpr.set(n);
-    return R(n);
+    return Fmt("r%u", n);
 }
 std::string CodeGen::Ra0(uint32_t n) { return n ? R(n) : "0ull"; }
 std::string CodeGen::F(uint32_t n) {
     used_.fpr.set(n);
+    step_.read.fpr.set(n);
     return Fmt("f%u", n);
 }
 std::string CodeGen::Fw(uint32_t n) {
+    used_.fpr.set(n);
     written_.fpr.set(n);
+    step_.wrote.fpr.set(n);
     sync_.dirty.fpr.set(n);
-    return F(n);
+    return Fmt("f%u", n);
 }
 std::string CodeGen::V(uint32_t n) {
     used_.vr.set(n);
+    step_.read.vr.set(n);
     return Fmt("v%u", n);
 }
 std::string CodeGen::Vw(uint32_t n) {
+    halves_.erase(n);
+    used_.vr.set(n);
     written_.vr.set(n);
+    step_.wrote.vr.set(n);
     sync_.dirty.vr.set(n);
-    return V(n);
+    return Fmt("v%u", n);
 }
 std::string CodeGen::Cr(uint32_t n) {
     used_.cr.set(n);
+    step_.read.cr.set(n);
     return Fmt("cr%u", n);
 }
 std::string CodeGen::Crw(uint32_t n) {
+    used_.cr.set(n);
     written_.cr.set(n);
+    step_.wrote.cr.set(n);
     sync_.dirty.cr.set(n);
-    return Cr(n);
+    return Fmt("cr%u", n);
 }
 std::string CodeGen::CrBit(uint32_t bit) { return Cr(bit / 4) + "." + kCrBits[bit % 4]; }
-std::string CodeGen::CrBitW(uint32_t bit) { return Crw(bit / 4) + "." + kCrBits[bit % 4]; }
+// the field's other bits stay, so it is read too
+std::string CodeGen::CrBitW(uint32_t bit) {
+    Cr(bit / 4);
+    return Crw(bit / 4) + "." + kCrBits[bit % 4];
+}
 std::string CodeGen::Ctr() {
     used_.ctr = true;
+    step_.read.ctr = true;
     return "ctr";
 }
 std::string CodeGen::CtrW() {
+    used_.ctr = true;
     written_.ctr = true;
+    step_.wrote.ctr = true;
     sync_.dirty.ctr = true;
-    return Ctr();
+    return "ctr";
 }
 std::string CodeGen::Lr() {
     used_.lr = true;
+    step_.read.lr = true;
     return "lr";
 }
 std::string CodeGen::LrW() {
+    used_.lr = true;
     written_.lr = true;
+    step_.wrote.lr = true;
     sync_.dirty.lr = true;
-    return Lr();
+    return "lr";
 }
 std::string CodeGen::Ca() {
     used_.ca = true;
+    step_.read.ca = true;
     return "xer_ca";
 }
 std::string CodeGen::CaW() {
+    used_.ca = true;
     written_.ca = true;
+    step_.wrote.ca = true;
     sync_.dirty.ca = true;
-    return Ca();
+    return "xer_ca";
 }
 std::string CodeGen::So() {
     used_.so = true;
+    step_.read.so = true;
     return "xer_so";
 }
 std::string CodeGen::SoW() {
+    used_.so = true;
     written_.so = true;
+    step_.wrote.so = true;
     sync_.dirty.so = true;
-    return So();
+    return "xer_so";
 }
 std::string CodeGen::Ov() {
     used_.ov = true;
+    step_.read.ov = true;
     return "xer_ov";
 }
 // overflow also sets SO
 std::string CodeGen::OvW() {
+    used_.ov = true;
     written_.ov = true;
+    step_.wrote.ov = true;
     sync_.dirty.ov = true;
+    So();
     SoW();
-    return Ov();
+    return "xer_ov";
 }
 
 // Rc = 1: cr0 from the low 32 bits
@@ -256,6 +313,7 @@ std::string CodeGen::Declarations() const {
     if (used_.ov) add("uint8_t", "xer_ov", "ctx.xer_ov");
     if (used_.so) add("uint8_t", "xer_so", "ctx.xer_so");
     for (uint32_t at : jumps_) s += Fmt("\tjmp_buf jump_%08X;\n", at);
+    for (uint32_t at : half_loads_) s += Fmt("\tuint32_t ea_%08X;\n", at);
     return s;
 }
 
@@ -268,7 +326,7 @@ void CodeGen::Unimpl(const Insn& i) {
 std::string CodeGen::Jump(uint32_t from, uint32_t to) {
     if (body_set_.count(to)) {
         labels_.insert(to);
-        Flow(to);
+        Reach(to);
         if (to <= from) return Fmt("{ PPC_BARRIER(); goto loc_%08X; }", to);
         return Fmt("goto loc_%08X;", to);
     }
@@ -287,8 +345,10 @@ std::string CodeGen::CallImport(uint32_t slot) const {
 
 std::string CodeGen::TailCall(uint32_t to) {
     auto f = an_.functions.find(to);
-    if (f == an_.functions.end() || f->second.kind == Kind::Import) unknown_calls_ = true;
-    else callees_.push_back(to);
+    bool known = f != an_.functions.end() && f->second.kind != Kind::Import;
+    step_.tails.push_back(known ? to : 0);
+    if (known) callees_.push_back(to);
+    else unknown_calls_ = true;
     if (f == an_.functions.end())
         return Fmt("{ PPC_SPILL; ppc_icall(ctx, base, 0x%Xu); return; }", to);
     if (f->second.kind == Kind::Import)
@@ -315,6 +375,9 @@ void CodeGen::EmitCall(const Insn& i, uint32_t target) {
         return;
     }
     Line(Fmt("\t%s = 0x%Xull;", LrW().c_str(), i.addr + 4));
+    step_.at = i.addr;
+    step_.callee = target;
+    step_.call = Step::Call::Any;
     auto jmp = an_.cfg.symbols.find("Crt_SetJmp");
     if (jmp != an_.cfg.symbols.end() && jmp->second == target) {
         // guest longjmp restores the context; clang's builtin loses frames
@@ -325,21 +388,23 @@ void CodeGen::EmitCall(const Insn& i, uint32_t target) {
                  i.addr, Sub(target).c_str(), i.addr));
     } else if (f == an_.functions.end()) {
         unknown_calls_ = true;
-        Line(Fmt("\tPPC_SPILL; ppc_icall(ctx, base, 0x%Xu); PPC_RELOAD;", target));
+        Leave(Fmt("\tPPC_SPILL; ppc_icall(ctx, base, 0x%Xu); PPC_RELOAD;", target), Arguments(0, i.addr));
     } else if (f->second.kind == Kind::Import) {
         unknown_calls_ = true;
-        Line(Fmt("\tPPC_SPILL; %s; PPC_RELOAD;", CallImport(import_slots_.at(target)).c_str()));
+        std::string call = CallImport(import_slots_.at(target));
+        Leave(Fmt("\tPPC_SPILL; %s; PPC_RELOAD;", call.c_str()), Arguments(0, i.addr));
     } else {
         callees_.push_back(target);
         if (!Exact(target) || sync_.all || !reachable_) {
-            Line(Fmt("\tPPC_SPILL; %s(ctx, base); PPC_RELOAD;", Sub(target).c_str()));
+            Leave(Fmt("\tPPC_SPILL; %s(ctx, base); PPC_RELOAD;", Sub(target).c_str()), Arguments(target, i.addr));
             return;
         }
         reloads_.insert(target);
         exact_called_.insert(target);
         callee_ = target;
         const char* body = local_.count(target) ? "local_" : "__imp__";
-        Line(Fmt("\tPPC_SPILL; %s%s(ctx, base); PPC_RELOAD_%08X;", body, Sub(target).c_str(), target));
+        Leave(Fmt("\tPPC_SPILL; %s%s(ctx, base); PPC_RELOAD_%08X;", body, Sub(target).c_str(), target),
+              Arguments(target, i.addr));
         callee_ = 0;
     }
 }
@@ -352,7 +417,10 @@ void CodeGen::EmitHelper(uint32_t entry, bool tail) {
         Line("\t// " + ppc::Text(h));
         EmitInsn(h);
     }
-    if (tail) Line("\tPPC_SPILL; return;");
+    if (tail) {
+        step_.returns = true;
+        Leave("\tPPC_SPILL; return;", Results(entry_));
+    }
 }
 
 // jump tables become a switch, other bcctr a table jump
@@ -360,15 +428,28 @@ void CodeGen::EmitIndirect(const Insn& i) {
     auto jt = an_.jump_tables.find(i.addr);
     unknown_calls_ = true;
     if (jt == an_.jump_tables.end()) {
+        step_.leaves = an_.unresolved.count(i.addr) != 0;
+        step_.tails.push_back(0);
         Line(Fmt("\tPPC_SPILL; [[clang::musttail]] return ppc_jump_ctr(ctx, base);"));
         return;
     }
     Line(Fmt("\tswitch (uint32_t(%s)) {", Ctr().c_str()));
     std::set<uint32_t> done;
     for (uint32_t t : jt->second.targets)
-        if (done.insert(t).second) Line(Fmt("\tcase 0x%Xu: %s", t, Jump(i.addr, t).c_str()));
+        if (done.insert(t).second) Leave(Fmt("\tcase 0x%Xu: %s", t, Jump(i.addr, t).c_str()), TailArguments(t));
     Line("\tdefault: PPC_SPILL; [[clang::musttail]] return ppc_jump_ctr(ctx, base);");
     Line("\t}");
+}
+
+void CodeGen::EmitPointerCall(const Insn& i, const std::string& cond, const char* before, const std::string& target) {
+    step_.at = i.addr;
+    step_.call = Step::Call::Any;
+    step_.skips = cond != "true";
+    std::string lr = LrW();
+    if (step_.skips) step_.wrote.lr = false;
+    Leave(Fmt("\tif (%s) { %s%s = 0x%Xull; PPC_SPILL; %s; PPC_RELOAD; }", cond.c_str(), before, lr.c_str(), i.addr + 4,
+              CallPointer(target).c_str()),
+          Arguments(0, i.addr));
 }
 
 bool CodeGen::EmitBranch(const Insn& i) {
@@ -378,7 +459,7 @@ bool CodeGen::EmitBranch(const Insn& i) {
             bool helper = f != an_.functions.end() && IsHelper(f->second.kind);
             if (i.Link()) EmitCall(i, i.Target());
             else if (helper) EmitHelper(i.Target(), true);
-            else Line("\t" + Jump(i.addr, i.Target()));
+            else Leave("\t" + Jump(i.addr, i.Target()), TailArguments(i.Target()));
             return true;
         }
         case Op::bc: {
@@ -388,9 +469,12 @@ bool CodeGen::EmitBranch(const Insn& i) {
                 conditional_ = true;
                 EmitCall(i, i.Target());
                 conditional_ = false;
+                step_.wrote.lr = false;
+                step_.skips = true;
                 Line("\t}");
             } else {
-                Line(Fmt("\tif (%s) %s", c.c_str(), Jump(i.addr, i.Target()).c_str()));
+                std::string jump = Jump(i.addr, i.Target());
+                Leave(Fmt("\tif (%s) %s", c.c_str(), jump.c_str()), TailArguments(i.Target()));
             }
             return true;
         }
@@ -398,13 +482,14 @@ bool CodeGen::EmitBranch(const Insn& i) {
             std::string c = BranchCond(i);
             if (i.Link()) {
                 unknown_calls_ = true;
-                Line(Fmt("\tif (%s) { uint32_t t = uint32_t(%s); %s = 0x%Xull; PPC_SPILL; %s; PPC_RELOAD; }",
-                         c.c_str(), Lr().c_str(), LrW().c_str(), i.addr + 4, CallPointer("t").c_str()));
+                EmitPointerCall(i, c, Fmt("uint32_t t = uint32_t(%s); ", Lr().c_str()).c_str(), "t");
             } else if (to_context_) {
                 unknown_calls_ = true;
+                step_.tails.push_back(0);
                 Line(Fmt("\tif (%s) { PPC_SPILL; ppc_resume(ctx, base); return; }", c.c_str()));
             } else {
-                Line(Fmt("\tif (%s) { PPC_SPILL; return; }", c.c_str()));
+                step_.returns = true;
+                Leave(Fmt("\tif (%s) { PPC_SPILL; return; }", c.c_str()), Results(entry_));
             }
             return true;
         }
@@ -412,11 +497,11 @@ bool CodeGen::EmitBranch(const Insn& i) {
             std::string c = BranchCond(i);
             if (!Always(i.Bo()) || i.Link()) unknown_calls_ = true;
             if (i.Link()) {
-                Line(Fmt("\tif (%s) { %s = 0x%Xull; PPC_SPILL; %s; PPC_RELOAD; }", c.c_str(), LrW().c_str(),
-                         i.addr + 4, CallPointer("uint32_t(" + Ctr() + ")").c_str()));
+                EmitPointerCall(i, c, "", "uint32_t(" + Ctr() + ")");
             } else if (Always(i.Bo())) {
                 EmitIndirect(i);
             } else {
+                step_.tails.push_back(0);
                 Line(Fmt("\tif (%s) { PPC_SPILL; [[clang::musttail]] return ppc_jump_ctr(ctx, base); }", c.c_str()));
             }
             return true;
@@ -428,21 +513,31 @@ bool CodeGen::EmitBranch(const Insn& i) {
 
 void CodeGen::EmitInsn(const Insn& i) {
     insn_count_++;
-    if (EmitBranch(i) || EmitArith(i) || EmitLogical(i) || EmitRotate(i) || EmitCompare(i) || EmitLoadStore(i) ||
-        EmitSystem(i) || EmitFloat(i) || EmitVector(i))
-        return;
-    Unimpl(i);
+    bool known = EmitBranch(i) || EmitArith(i) || EmitLogical(i) || EmitRotate(i) || EmitCompare(i) ||
+                 EmitLoadStore(i) || EmitSystem(i) || EmitFloat(i) || EmitVector(i);
+    if (!known) Unimpl(i);
+    std::string_view name = ppc::Name(i.op);
+    if (name.starts_with("st") || name.starts_with("dcbz") || name.starts_with("b")) halves_.clear();
+    // a register that cancels itself out was not read
+    if (i.op == Op::or_ && i.Rt() == i.Rb() && i.Rt() == i.Ra()) step_ = {};  // a nop
+    if (i.op == Op::xor_ && i.Rt() == i.Rb()) step_.read.gpr.reset(i.Rt());
+    if (i.op == Op::subfe && i.Ra() == i.Rb()) step_.read.gpr.reset(i.Ra());
+    if (i.op == Op::vxor && i.Ra() == i.Rb()) step_.read.vr.reset(i.Ra());
+    if (i.op == Op::vxor128 && i.Va128() == i.Vb128()) step_.read.vr.reset(i.Va128());
+    if (HomesArgument(i)) std::swap(step_.homed.gpr, step_.read.gpr);
+    step_.runs_on = !EndsPath(i) || i.op == Op::tw || i.op == Op::twi;
+    EndStep();
 }
 
 // bodies running off their end continue at the next address
 void CodeGen::EmitFallthrough(uint32_t next) {
     if (body_set_.count(next)) {
         labels_.insert(next);
-        Flow(next);
+        Reach(next);
         Line(Fmt("\tgoto loc_%08X;", next));
         reachable_ = false;
     } else if (an_.functions.count(next)) {
-        Line("\t" + TailCall(next));
+        Leave("\t" + TailCall(next), TailArguments(next));
         reachable_ = false;
     } else {
         Line(Fmt("\tPPC_SPILL; ppc_trap(ctx, 0x%Xu, \"ran off the decoded code\");", next));
@@ -479,7 +574,11 @@ void CodeGen::EmitBody(const std::vector<uint32_t>& body) {
         EmitInsn(i);
         EmitHooks(va, true);
         bool next_in_order = k + 1 < body.size() && body[k + 1] == va + 4;
-        if (!EndsPath(i) && !next_in_order) EmitFallthrough(va + 4);
+        if (!EndsPath(i) && !next_in_order) {
+            EmitFallthrough(va + 4);
+            step_.runs_on = false;
+            EndStep();
+        }
         bool trap = i.op == Op::tw || i.op == Op::twi;
         if (EndsPath(i) && !trap) reachable_ = false;
     }
@@ -490,18 +589,25 @@ void CodeGen::EmitPass(const std::vector<uint32_t>& body, bool entry_first) {
     written_ = {};
     sync_ = {};
     reachable_ = true;
+    step_ = {};
     label_out_.clear();
     body_.clear();
     jumps_.clear();
+    halves_.clear();
+    half_loads_.clear();
     unknown_calls_ = false;
     callees_.clear();
     reloads_.clear();
     if (!resume_at_.empty()) {
-        for (uint32_t at : resume_at_) Flow(at);
+        for (uint32_t at : resume_at_) Reach(at);
         reachable_ = false;
     } else if (!entry_first) {
-        Flow(entry_);
+        Reach(entry_);
         reachable_ = false;
+    }
+    if (!step_.jumps.empty()) {
+        step_.runs_on = false;
+        EndStep();
     }
     if (body.empty()) Line(Fmt("\tppc_trap(ctx, 0x%Xu, \"function was not decoded\");", entry_));
     EmitBody(body);
@@ -542,11 +648,10 @@ void CodeGen::Summarize(const std::vector<uint32_t>& funcs) {
     summarizing_ = true;
     for (uint32_t f : funcs) summaries_[f].all = true;
     for (uint32_t f : funcs) {
-        bool host = an_.cfg.trace.count(f) || an_.cfg.overridden.count(f);
-        if (an_.functions.at(f).kind == Kind::Import || host) continue;
+        if (an_.functions.at(f).kind == Kind::Import) continue;
         first_pass_ = true;
         EmitPass(an_.Body(f), BeginFunction(f));
-        summaries_[f] = {unknown_calls_, used_, written_, callees_};
+        if (!Replaced(f)) summaries_[f] = {unknown_calls_, used_, written_, callees_};
     }
     summarizing_ = false;
     insn_count_ = insn_count;
@@ -570,6 +675,7 @@ void CodeGen::Summarize(const std::vector<uint32_t>& funcs) {
             }
         }
     }
+    FindNeeded(funcs);
 }
 
 std::string CodeGen::EmitFunction(uint32_t entry) {

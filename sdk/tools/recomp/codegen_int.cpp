@@ -200,7 +200,7 @@ bool CodeGen::EmitLogical(const Insn& i) {
     } else {
         return EmitLogicalImmediate(i);
     }
-    if (i.Record()) RecordCr0(R(i.Ra()));
+    if (i.Record()) RecordCr0(Rw(i.Ra()));
     return true;
 }
 
@@ -218,7 +218,7 @@ bool CodeGen::EmitLogicalImmediate(const Insn& i) {
     }
     if (i.op == Op::ori && i.word == 0x60000000) return true;
     Line(Fmt("\t%s = %s %s 0x%llXull;", Rw(i.Ra()).c_str(), R(i.Rt()).c_str(), op, (unsigned long long)imm));
-    if (i.op == Op::andi_dot || i.op == Op::andis_dot) RecordCr0(R(i.Ra()));
+    if (i.op == Op::andi_dot || i.op == Op::andis_dot) RecordCr0(Rw(i.Ra()));
     return true;
 }
 
@@ -256,13 +256,13 @@ bool CodeGen::EmitRotate(const Insn& i) {
         default:
             return false;
     }
-    std::string ra = R(i.Ra());
+    std::string d = Rw(i.Ra());
     if (insert)
-        Line(Fmt("\t%s = (%s & 0x%llXull) | (%s & 0x%llXull);", Rw(i.Ra()).c_str(), rot.c_str(),
-                 (unsigned long long)mask, ra.c_str(), (unsigned long long)~mask));
+        Line(Fmt("\t%s = (%s & 0x%llXull) | (%s & 0x%llXull);", d.c_str(), rot.c_str(), (unsigned long long)mask,
+                 R(i.Ra()).c_str(), (unsigned long long)~mask));
     else
-        Line(Fmt("\t%s = %s & 0x%llXull;", Rw(i.Ra()).c_str(), rot.c_str(), (unsigned long long)mask));
-    if (i.Record()) RecordCr0(ra);
+        Line(Fmt("\t%s = %s & 0x%llXull;", d.c_str(), rot.c_str(), (unsigned long long)mask));
+    if (i.Record()) RecordCr0(d);
     return true;
 }
 

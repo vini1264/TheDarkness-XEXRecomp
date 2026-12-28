@@ -780,7 +780,7 @@ private:
 
     // a lock and wake per draw cost more than batching
     uint64_t Push(std::unique_ptr<Command> c) {
-        constexpr Op kBatched[] = {Op::Draw, Op::Clear, Op::Signal, Op::BeginQuery, Op::EndQuery, Op::Poll, Op::Hook};
+        constexpr Op kBatched[] = {Op::Draw, Op::Clear, Op::BeginQuery, Op::EndQuery, Op::Poll, Op::Hook};
         bool now = std::find(std::begin(kBatched), std::end(kBatched), c->op) == std::end(kBatched);
         uint64_t seq = c->seq = ++recorded_;
         pending_.push_back(std::move(c));
@@ -936,7 +936,8 @@ private:
 
     void Answer(const Command& c) {
         uint32_t samples = 0;
-        bool done = inner_->QueryResult(c.query, samples);
+        // a lost GPU never answers, the title would wait forever
+        bool done = inner_->QueryResult(c.query, samples) || inner_->Lost();
         auto until = std::chrono::steady_clock::now() + kLateWait;
         if (!done && c.wait) {
             app::CostTimer timer(app::g_cost.gpu_wait_ns);

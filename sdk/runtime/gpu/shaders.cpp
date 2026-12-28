@@ -7,6 +7,7 @@
 #include <cstdio>
 
 #include "app/app.h"
+#include "gpu/backend.h"
 
 namespace gpu {
 
@@ -317,15 +318,16 @@ float4 Gradients(float2 v) {
 
 // the console's texel, then the host texel in it
 const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, float q, bool depth) {
-    float2 at = floor(g_pixel) - q;
-    float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
     float2 dx = ddx_fine(uv);
     float2 dy = ddy_fine(uv);
+    bool aligned = abs(dx.y) + abs(dy.x) <= 1e-3 * (abs(dx.x) + abs(dy.y));
+    // most of a shadow's taps skip the rest
+    [branch] if (depth && !aligned) return (floor(uv * size / s + 1.0 / 1024) * s + 0.5 + q) / size;
+    float2 at = floor(g_pixel) - q;
+    float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
     float2 back = dx * sub.x + dy * sub.y;
     float2 title = floor((uv - back) * size / s + 1.0 / 1024);
-    bool aligned = abs(dx.y) + abs(dy.x) <= 1e-3 * (abs(dx.x) + abs(dy.y));
-    float2 own = floor(uv * size / s + 1.0 / 1024);
-    return depth && !aligned ? (own * s + 0.5 + q) / size : (title * s + 0.5 + q) / size + back;
+    return (title * s + 0.5 + q) / size + back;
 }
 )";
 // 1:1 title copies read each texel at its centre when scaled
@@ -454,6 +456,8 @@ const char* kDxbcPrelude = R"(#define select(c, a, b) ((c) ? (a) : (b))
 cbuffer Swizzles : register(b4) { uint4 g_swizzles[8]; };
 float4 Swizzled(float4 v, uint t) {
     uint m = g_swizzles[t >> 2][t & 3];
+    // xyzw: picking from an array is slow
+    [branch] if (m == 0x688) return v;
     float c[6] = {v.x, v.y, v.z, v.w, 0, 1};
     return float4(c[m & 7], c[(m >> 3) & 7], c[(m >> 6) & 7], c[(m >> 9) & 7]);
 }
@@ -490,6 +494,11 @@ float Comp32(uint v, uint flags) {
 
 )";
 
+// xmul as Vulkan drivers make one instruction; see KeepRounding
+const char* kKnownMultiply = R"(float xmul(float a, float b) { return select(b == 0, 0, a) * select(a == 0, 0, b); }
+float4 xmul(float4 a, float4 b) { return select(b == 0, (float4)0, a) * select(a == 0, (float4)0, b); }
+)";
+
 const char* kAnyLayout = R"(float Pick(float4 v, uint s) { return s < 4 ? v[s] : (s == 5 ? 1.0 : 0.0); }
 
 float4 VertexFetch(uint k, float index) {
@@ -507,8 +516,8 @@ const char* kVertexFetchBody = R"(    uint at = d.x + uint(max(int(round(index))
     uint fmt = d.z & 63;
     uint fl = (d.z >> 6) & 3;
     uint endian = (d.z >> 8) & 3;
-    uint4 w = uint4(Swap(g_vertices.Load(at), endian), Swap(g_vertices.Load(at + 4), endian),
-                    Swap(g_vertices.Load(at + 8), endian), Swap(g_vertices.Load(at + 12), endian));
+    uint4 w = g_vertices.Load4(at);
+    w = uint4(Swap(w.x, endian), Swap(w.y, endian), Swap(w.z, endian), Swap(w.w, endian));
     float4 v = float4(0, 0, 0, 1);
     bool fixed_point = true;
     switch (fmt) {
@@ -1224,7 +1233,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         } else {
             fetch = F("t%u.Sample(%s, %s)", t, smp.c_str(), at.c_str());
         }
-        bool wide = Pixel() && planar && t < 32 && op == kTextureFetch && !f.RegisterGradients() && !f.RegisterLod();
+        bool wide = kWideTaps && Pixel() && planar && t < 32 && op == kTextureFetch && !f.RegisterGradients() && !f.RegisterLod();
         if (wide) {
             // a branch: a ternary would run both
             Line("float4 ft;");
@@ -1443,6 +1452,10 @@ void Translator::EmitDispatch(const std::vector<Cf>& cfs) {
 std::string Translator::Head() const {
     std::string s = Dxbc() ? kDxbcPrelude : "";
     s += kPrelude + Hooks().Constants() + kPreludeEnd;
+    if (Spirv() && Pixel()) {
+        size_t multiply = s.find("float xmul(");
+        s.replace(multiply, s.find("float xdot4(") - multiply, kKnownMultiply);
+    }
     std::string stage = Pixel() ? kPixelPrelude : kVertexPrelude;
     if (!Pixel()) stage += std::string(layouts_.empty() ? kAnyLayout : kKnownLayout) + kVertexFetchBody;
     // DXBC has no register spaces
@@ -1502,7 +1515,7 @@ void CommitAlu() {
     }
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
     if (hooked_) s += Hooks().Helpers();
-    if (resolve_fetches_) s += std::string(kPointTexel) + kTitleTexel + kWideTap;
+    if (resolve_fetches_) s += std::string(kPointTexel) + kTitleTexel + (kWideTaps ? kWideTap : "");
     if (!info_.textures.empty() && !app::kGame.no_gamma_textures) s += kLinear;
     if (Barycentric()) s += kGradients;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {

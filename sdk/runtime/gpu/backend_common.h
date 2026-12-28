@@ -191,6 +191,13 @@ void EachSpan(const xenos::TextureFetch& t, const std::vector<xenos::Level>& lev
 constexpr uint32_t kWatchAfter = 240;
 
 template <class T>
+uint64_t GuestBytes(const T& tex) {
+    uint64_t bytes = 0;
+    EachSpan(tex.guest, tex.guest_levels, [&](uint32_t, uint32_t size) { bytes += size; });
+    return bytes;
+}
+
+template <class T>
 uint64_t PageWrites(const T& tex) {
     uint64_t sum = 0;
     EachSpan(tex.guest, tex.guest_levels, [&](uint32_t address, uint32_t size) {

@@ -106,15 +106,21 @@ void CodeGen::EmitHooks(uint32_t va, bool after) {
             for (const std::string& r : *h.regs) AddReg(r, regs);
             Add(used_, regs);
             Add(written_, regs);
+            Add(step_.read, regs);
             reload = RegisterBlock(regs, false);
             hook_regs_ = &regs;
         } else {
             unknown_calls_ = true;
+            step_.call = Step::Call::Hook;
         }
-        auto leave = [&](const Hook::Exit& x) { return x.ret ? std::string("PPC_SPILL; return;") : Jump(va, x.to); };
+        auto leave = [&](const Hook::Exit& x) {
+            step_.returns = step_.returns || x.ret;
+            return x.ret ? std::string("PPC_SPILL; return;") : Jump(va, x.to);
+        };
         if (!h.Returns()) {
             Line(Fmt("\tPPC_SPILL; %s(ctx, base);%s", h.call.c_str(), reload.c_str()));
             hook_regs_ = nullptr;
+            EndStep();
             continue;
         }
         Line(Fmt("\t{ PPC_SPILL; bool hook = %s(ctx, base);%s", h.call.c_str(), reload.c_str()));
@@ -123,6 +129,7 @@ void CodeGen::EmitHooks(uint32_t va, bool after) {
         if (h.on_true.set) s += " if (hook) { " + leave(h.on_true) + " }";
         if (h.on_false.set) s += " if (!hook) { " + leave(h.on_false) + " }";
         Line(s + " }");
+        EndStep();
     }
 }
 

@@ -592,13 +592,16 @@ void Analysis::SeedPointers() {
         }
     }
     size_t from_data = targets.size();
+    std::unordered_set<uint32_t> outside;  // made in another function, so no jump table bases
     for (auto& [entry, body] : bodies_) {
         Regs r;
         for (uint32_t a : body) {
             Insn i = At(a);
             Step(r, i);
-            if (i.op == Op::addi && r.r[i.Rt()].kind == Value::kConst && IsCode(r.r[i.Rt()].value))
-                targets.push_back(r.r[i.Rt()].value);
+            if (i.op != Op::addi || r.r[i.Rt()].kind != Value::kConst || !IsCode(r.r[i.Rt()].value)) continue;
+            uint32_t v = r.r[i.Rt()].value;
+            targets.push_back(v);
+            if (!std::binary_search(body.begin(), body.end(), v)) outside.insert(v);
         }
     }
     for (size_t k = 0; k < targets.size(); k++) {
@@ -609,8 +612,9 @@ void Analysis::SeedPointers() {
             AddFunction(t);
             continue;
         }
-        // code constants skipped: often jump table bases
-        if (k < from_data && CoverAt(t) == kBody && !PdataOwner(t) && EndsPath(At(t - 4))) {
+        // a leaf with no .pdata that other leaves jump to
+        bool starts = EndsPath(At(t - 4)) || img.U32(t - 4) == kPadding;
+        if ((k < from_data || outside.count(t)) && CoverAt(t) == kBody && !PdataOwner(t) && starts) {
             AddFunction(t);
             continue;
         }

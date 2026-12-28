@@ -35,7 +35,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 // raise when the translator's output changes
-constexpr uint64_t kCacheVersion = 2;
+constexpr uint64_t kCacheVersion = 3;
 constexpr uint64_t kCheckSeed = 0x5EC0D0C4EC4ull;  // second hash, so a key collision is a miss
 constexpr uint32_t kShaderMagic[kShaderTargets] = {0x4C495844, 0x43425844, 0x56525053};
 // raise one when its compiled code changes for the same HLSL
@@ -148,14 +148,43 @@ bool Compile(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_
 
 // SPIR-V words and enumerants
 constexpr size_t kSpirvHeaderWords = 5;
+constexpr uint32_t kOpUndef = 1;
+constexpr uint32_t kOpTypeVoid = 19;
+constexpr uint32_t kOpTypeFloat = 22;
+constexpr uint32_t kOpConstant = 43;
+constexpr uint32_t kOpConstantComposite = 44;
+constexpr uint32_t kOpConstantNull = 46;
 constexpr uint32_t kOpDecorate = 71;
+constexpr uint32_t kOpVectorShuffle = 79;
+constexpr uint32_t kOpCompositeConstruct = 80;
+constexpr uint32_t kOpCompositeExtract = 81;
+constexpr uint32_t kOpCompositeInsert = 82;
+constexpr uint32_t kOpFNegate = 127;
+constexpr uint32_t kOpFAdd = 129;
+constexpr uint32_t kOpFSub = 131;
+constexpr uint32_t kOpFMul = 133;
+constexpr uint32_t kOpFDiv = 136;
+constexpr uint32_t kOpVectorTimesScalar = 142;
+constexpr uint32_t kOpDot = 148;
+constexpr uint32_t kOpSelect = 169;
 constexpr uint32_t kFlat = 14;
+constexpr uint32_t kNoContraction = 42;
 constexpr uint32_t kPerVertex = 5285;
+
+std::vector<uint32_t> Words(const std::vector<uint8_t>& spirv) {
+    std::vector<uint32_t> words(spirv.size() / sizeof(uint32_t));
+    std::memcpy(words.data(), spirv.data(), spirv.size());
+    return words;
+}
+
+void SetWords(std::vector<uint8_t>& spirv, const std::vector<uint32_t>& words) {
+    spirv.resize(words.size() * sizeof(uint32_t));
+    std::memcpy(spirv.data(), words.data(), spirv.size());
+}
 
 // DXC also marks these Flat, which crashes RADV
 void DropPerVertexFlat(std::vector<uint8_t>& spirv) {
-    std::vector<uint32_t> words(spirv.size() / sizeof(uint32_t));
-    std::memcpy(words.data(), spirv.data(), spirv.size());
+    std::vector<uint32_t> words = Words(spirv);
     auto decorates = [&](size_t at, uint32_t decoration) {
         return (words[at] & 0xFFFF) == kOpDecorate && words[at + 2] == decoration;
     };
@@ -173,8 +202,101 @@ void DropPerVertexFlat(std::vector<uint8_t>& spirv) {
         if (decorates(at, kFlat) && per_vertex.contains(words[at + 1])) continue;
         kept.insert(kept.end(), words.begin() + at, words.begin() + next);
     }
-    spirv.resize(kept.size() * sizeof(uint32_t));
-    std::memcpy(spirv.data(), kept.data(), spirv.size());
+    SetWords(spirv, kept);
+}
+
+// keeps drivers from fusing kKnownMultiply into sums
+void KeepRounding(std::vector<uint8_t>& spirv) {
+    using Ids = std::unordered_set<uint32_t>;
+    struct Sum {
+        uint32_t id;
+        uint32_t of[2];
+    };
+    std::vector<uint32_t> words = Words(spirv);
+    std::unordered_map<uint32_t, uint32_t> part;     // value to the one it is part of
+    std::unordered_map<uint32_t, uint32_t> negated;  // value to the one it negates
+    std::unordered_map<uint32_t, const uint32_t*> selects;
+    std::vector<Sum> sums;
+    std::vector<uint32_t> marked;
+    Ids zeros;
+    Ids undefined;
+    Ids products;  // of other multiplies and divides
+    size_t types = 0;
+    for (size_t at = kSpirvHeaderWords; at < words.size(); at += words[at] >> 16) {
+        uint32_t op = words[at] & 0xFFFF;
+        if (!types && op >= kOpTypeVoid && op <= kOpTypeFloat) types = at;
+        if ((op != kOpUndef && op < kOpConstant) || op == kOpDecorate || words[at] >> 16 < 3) continue;
+        uint32_t id = words[at + 2];
+        const uint32_t* args = &words[at + 3];
+        const uint32_t* end = &words[at] + (words[at] >> 16);
+        auto in = [](const Ids& ids) { return [&ids](uint32_t v) { return ids.contains(v); }; };
+        switch (op) {
+            case kOpConstantNull: zeros.insert(id); [[fallthrough]];
+            case kOpUndef: undefined.insert(id); break;
+            case kOpConstant:
+                if (std::all_of(args, end, [](uint32_t v) { return v == 0; })) zeros.insert(id);
+                break;
+            case kOpConstantComposite:
+                if (std::all_of(args, end, in(zeros))) zeros.insert(id);
+                break;
+            case kOpSelect: selects[id] = args; break;
+            case kOpFMul: {
+                auto zero_or = [&](uint32_t v) { return selects.contains(v) && zeros.contains(selects[v][1]); };
+                if (zero_or(args[0]) && zero_or(args[1])) marked.push_back(id);
+                else products.insert(id);
+                break;
+            }
+            case kOpVectorShuffle:
+                if (args[0] == args[1] || undefined.contains(args[1])) part[id] = args[0];
+                if (std::any_of(args, args + 2, in(products))) products.insert(id);
+                break;
+            case kOpCompositeExtract:
+                part[id] = args[0];
+                if (products.contains(args[0])) products.insert(id);
+                break;
+            case kOpCompositeInsert:
+                if (std::any_of(args, args + 2, in(products))) products.insert(id);
+                break;
+            case kOpCompositeConstruct:
+                if (std::any_of(args, end, in(products))) products.insert(id);
+                break;
+            case kOpFNegate:
+                negated[id] = args[0];
+                if (products.contains(args[0])) products.insert(id);
+                break;
+            case kOpFAdd:
+            case kOpFSub: sums.push_back({id, {args[0], args[1]}}); break;
+            default:
+                if (op == kOpFDiv || (op >= kOpVectorTimesScalar && op <= kOpDot)) products.insert(id);
+        }
+    }
+    if (marked.empty()) return;
+
+    auto whole = [&](uint32_t id) {
+        for (auto it = part.find(id); it != part.end(); it = part.find(id)) id = it->second;
+        return id;
+    };
+    std::unordered_map<uint32_t, const Sum*> by_id;
+    for (const Sum& s : sums) by_id[s.id] = &s;
+    Ids cancels;  // x + y - y, dropped by drivers
+    for (const Sum& s : sums) {
+        for (int i = 0; i < 2; i++) {
+            auto sum = by_id.find(whole(s.of[i]));
+            auto minus = negated.find(whole(s.of[1 - i]));
+            if (sum == by_id.end() || minus == negated.end()) continue;
+            const uint32_t* of = sum->second->of;
+            uint32_t taken = whole(minus->second);
+            if (whole(of[0]) == taken || whole(of[1]) == taken) cancels.insert({s.id, sum->first});
+        }
+    }
+    for (const Sum& s : sums) {
+        bool free = products.contains(s.of[0]) || products.contains(s.of[1]) || cancels.contains(s.id);
+        if (!free) marked.push_back(s.id);
+    }
+    std::vector<uint32_t> marks;
+    for (uint32_t id : marked) marks.insert(marks.end(), {3 << 16 | kOpDecorate, id, kNoContraction});
+    words.insert(words.begin() + types, marks.begin(), marks.end());
+    SetWords(spirv, words);
 }
 
 // SPIR-V 1.3, D3D cbuffer layout
@@ -209,6 +331,7 @@ bool CompileSpirv(const std::string& hlsl, const wchar_t* profile, std::vector<u
     auto* p = static_cast<const uint8_t*>(obj->GetBufferPointer());
     spirv.assign(p, p + obj->GetBufferSize());
     DropPerVertexFlat(spirv);
+    KeepRounding(spirv);
     return true;
 }
 

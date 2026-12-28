@@ -11,6 +11,7 @@
 #include "gpu/screenshot.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
+#include "gpu/video_memory.h"
 #include "gpu/xenos_format.h"
 
 #include <d3d11_4.h>
@@ -228,6 +229,9 @@ struct Resolved {
     uint32_t levels = 1;
     bool half_centres = false;
     int32_t copied = -1;  // block compressed fetches may read it
+    uint32_t guest_bytes = 0;  // of the console's texture
+    uint64_t written = 0;      // resolves_ at its last resolve or copy
+    uint64_t used = 0;         // presents_ when last written or read
 };
 
 constexpr uint32_t kReadSlots = 4;  // frames in flight plus one
@@ -616,6 +620,7 @@ private:
                              uint32_t faces = 1, uint32_t levels = 1);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
+    void ReleaseUnused();
     void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r);
     void CopyResolved(Resolved& from, Resolved& to, const Rect& src, const Rect& dst);
     void LatchCpuRead(const uint32_t fetch[6]);
@@ -683,6 +688,7 @@ private:
     std::atomic<bool> lost_{false};
     uint64_t frame_ = 0;
     uint64_t presents_ = 0;
+    uint64_t resolves_ = 0;  // so far
     bool tearing_ = false;
     uint32_t swap_w_ = 0, swap_h_ = 0;
     // HDR10 output
@@ -1073,11 +1079,13 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     if (hooks_ && !hooks_->TargetKey(sf, depth, key)) return nullptr;
     uint64_t map_key = TargetMapKey(sf.base, sf.format, sf.samples, depth, width, title ? ~key : key);
     Target& t = targets_[map_key];
+    t.used = presents_;
     float want = title ? 1.0f : depth ? scale_ : shrunk_.Scale(map_key, scale_);
     float scale = EdgeScale(want, width, std::max(height, t.height));
     if (t.tex && t.height >= height && t.scale == scale) return &t;
     Target old = std::move(t);
     t = {};
+    t.used = presents_;
     t.depth = depth;
     t.surface = sf;
     t.samples = HostSamples(sf.samples);
@@ -1497,6 +1505,7 @@ Resolved* D3D11Backend::FindResolved(const xenos::TextureFetch& t, const Texture
         });
         if (spare != last) r = &spare->second;
     }
+    r->used = presents_;
     // BC fetch never reads a resolve: address reused
     bool blocks = xenos::Info(t.format).block > 1 && r->copied != int32_t(t.format);
     bool cube = b.dimension == uint8_t(xenos::Dimension::Cube);
@@ -2439,6 +2448,7 @@ void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], f
 void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     tex_epoch_++;
     g_perf.resolves++;
+    resolves_++;
     uint32_t height = std::max<uint32_t>(TargetHeight(s), uint32_t(r.rect.y2));
     Target* src = r.source < 4 ? ColorTarget(s, r.source, height) : DepthTarget(s, height);
     if (src) ApplySpanClear(*src);
@@ -2470,6 +2480,9 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
         Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, src->key), host, w, h, scale, r.dst_faces,
                                        r.dst_levels);
         dst.copied = -1;
+        dst.guest_bytes = w * h * fi.bytes * r.dst_faces;
+        dst.written = resolves_;
+        dst.used = presents_;
         dst.half_centres = Bits(s.Reg(kPaSuVtxCntl), 0, 1);
         if (dst.tex) CopyResolve(*src, dst, r);
         if (dst.tex && hooks_) hooks_->Resolved(*this, s, *src, r);
@@ -2564,6 +2577,26 @@ void D3D11Backend::DropResolved(uint32_t base) {
     Unbind();
 }
 
+// long unused and lost on the console too
+void D3D11Backend::ReleaseUnused() {
+    auto unused = [&](uint64_t used) { return presents_ - used > kKeptUnused; };
+    std::erase_if(spare_resolved_, [&](auto& entry) { return unused(entry.second.used); });
+    std::erase_if(resolved_, [&](auto& entry) {
+        auto& [key, r] = entry;
+        return r.tex && unused(r.used) && Overwritten(resolved_, uint32_t(key), r);
+    });
+    auto tiles = [&](const Target& t) { return SpanTiles(t); };
+    std::erase_if(targets_, [&](auto& entry) {
+        Target& t = entry.second;
+        if (!unused(t.used) || !DrawnOver(targets_, t, tiles)) return false;
+        ReleasePicture(t.copy);
+        ReleasePicture(t.stencil);
+        span_clears_.erase(&t);
+        return true;
+    });
+    if (ReleaseTextures(textures_, presents_, GuestBytes<Texture>, [](Texture&) {})) Unbind();
+}
+
 // D3DX copies through guest memory: kept like the resolve
 void D3D11Backend::Copy(const CopyArgs& c) {
     tex_epoch_++;
@@ -2599,6 +2632,8 @@ void D3D11Backend::Copy(const CopyArgs& c) {
         Resolved& in = resolved_[ResolvedKey(src.base, key)];
         Resolved& out = EnsureResolved(ResolvedKey(dst.base, key), host, dst.width, dst.height, in.scale);
         out.copied = int32_t(dst.format);
+        out.written = resolves_;
+        out.used = presents_;
         if (out.tex) CopyResolved(in, out, sr, dr);
     }
 }
@@ -2866,6 +2901,7 @@ void D3D11Backend::DrawFront(const xenos::TextureFetch& t, const Pic* shown, ID3
     auto resolved = resolved_.find(ResolvedKey(t.base, 0));
     if (resolved != resolved_.end() && resolved->second.srv) {
         Resolved& r = resolved->second;
+        r.used = presents_;
         BlitToSwap(r.srv.Get(), Swizzle(t), r.width * r.scale, r.height * r.scale, rtv);
     } else if (Texture* tex = EnsureTexture(t)) {
         if (!tex->views[0]) {
@@ -2954,6 +2990,7 @@ void D3D11Backend::Present(const uint32_t front[6]) {
     WaitFrame(uint32_t(frame_ % kFrames));
     LandCpuReads();
     if (texturedumper::Update()) ReleasePackTextures();
+    if (presents_ % kKeptUnused == 0) ReleaseUnused();
     latency::Executed();
 
     fps_frames_++;
@@ -3059,7 +3096,8 @@ Picture* D3D11Backend::Lend(TargetBase& base, bool stencil) {
 Picture* D3D11Backend::FindResolve(uint32_t address, uint64_t key) {
     auto it = resolved_.find(ResolvedKey(address, key));
     if (it == resolved_.end() || !it->second.srv || it->second.faces > 1) return nullptr;
-    const Resolved& r = it->second;
+    Resolved& r = it->second;
+    r.used = presents_;
     Pic& p = lent_.emplace_back();
     p.w = uint32_t(std::ceil(r.width * r.scale));
     p.h = uint32_t(std::ceil(r.height * r.scale));
@@ -3217,6 +3255,7 @@ void D3D11Backend::FinishCapture(const xenos::TextureFetch& front) {
     auto resolved = resolved_.find(ResolvedKey(front.base, 0));
     if (resolved != resolved_.end() && resolved->second.srv) {
         Resolved& r = resolved->second;
+        r.used = presents_;
         uint32_t w = uint32_t(std::ceil(r.width * r.scale));
         uint32_t h = uint32_t(std::ceil(r.height * r.scale));
         CapSave(r.srv.Get(), 1, false, w, h, "present");
