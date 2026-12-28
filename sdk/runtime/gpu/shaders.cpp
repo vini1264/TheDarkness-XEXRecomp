@@ -340,12 +340,15 @@ const char* kTitleTexel = R"(float2 TitleTexel(float2 uv, float2 size, bool reso
     bool level = k != 1 && abs(dx.y * size.y) < e && abs(dy.x * size.x) < e;
     // title texels a title pixel
     float2 span = abs(float2(dx.x, dy.y) * size) / (resolved ? 1 : k);
-    bool one = !resolved && all(abs(span - 1) < 1e-3);
-    bool shrinks = copy && k < 1 && min(span.x, span.y) > 1.5;
+    bool2 one = abs(span - 1) < (resolved ? 0 : 1e-3);
+    bool2 shrinks = abs(span - max(round(span), 2)) < (copy && k < 1 ? 1e-2 : 0);
+    // a blur's taps held at the screen's edge vary on one axis only
+    bool on = level && (all(one) || copy);
     float2 at = floor(g_pixel);
     float2 pos = at + 0.5 + g_centre_shift;
     float2 d = (floor(pos * k + 1e-3) + 0.5) / k - pos;
-    return level && (one || shrinks) ? uv + dx * d.x + dy * d.y : uv;
+    float2 shift = dx * d.x + dy * d.y;
+    return on ? uv + select(one, shift, select(shrinks, shift, (float2)0)) : uv;
 }
 )";
 // the console's gamma: four straight pieces, 10 bits out

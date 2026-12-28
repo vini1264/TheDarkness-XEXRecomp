@@ -322,14 +322,14 @@ struct Shown {
     float shift = 0;
     bool planar = false;
     bool soft = false;    // Resolved::soft
-    bool copy = false;    // a resolve, held at 1x or not
+    bool copy = false;    // SceneCopy
 };
 
 struct ResolveShift {
     uint32_t slots = 0;
     uint32_t point = 0;
     uint32_t depth = 0;  // of point, depth textures (DrawConstants::depth_ps)
-    uint32_t copies = 0;  // colour resolves, held ones too (DrawConstants::copies_ps)
+    uint32_t copies = 0;  // colour copies of the scene (DrawConstants::copies_ps)
     float shift = 0;
     uint32_t screens = 0;  // of slots, colour resolves past scale 1
     uint32_t soft = 0;     // of screens, Resolved::soft ones
@@ -443,7 +443,7 @@ struct PipelineKey {
 };
 
 // cache/pipelines.bin: header, then record + DXIL per pipeline
-constexpr uint32_t kPipelineCacheMagic = 0x35505358;
+constexpr uint32_t kPipelineCacheMagic = 0x37505358;
 struct PipelineRecord {
     PipelineKey key;
     uint32_t vs_size = 0;
@@ -2928,7 +2928,7 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
         // whole pixel centres: host texel i holds title position i / s
         float shift = r.faces > 1 || r.half_centres ? 0 : (r.scale - 1) / 2;
         bool title = r.scale == 1 && scale_ != 1;
-        return {r.res.Get(), &r.state, shift, r.faces == 1 && !title, r.soft, r.faces == 1};
+        return {r.res.Get(), &r.state, shift, r.faces == 1 && !title, r.soft, SceneCopy(r.width, r.height, r.faces)};
     }
     Texture* tex = FrameTexture(fetch, t);
     if (tex && tex->swap) tex = tex->swap;

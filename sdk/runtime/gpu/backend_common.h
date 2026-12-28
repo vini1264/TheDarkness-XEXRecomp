@@ -130,7 +130,7 @@ struct ResolveShift {
     uint32_t slots = 0;
     uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
     uint32_t depth = 0;  // of point, depth textures (DrawConstants::depth_ps)
-    uint32_t copies = 0;  // colour resolves, held ones too (DrawConstants::copies_ps)
+    uint32_t copies = 0;  // colour copies of the scene (DrawConstants::copies_ps)
     float shift = 0;
 };
 

@@ -3495,7 +3495,8 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
         VkImageView view = TextureView(b, fetch, stage, i, &resolve);
         if (!view) view = dim == 3 ? dummy_[2].view : (dim == 2 ? dummy_[1].view : dummy_[0].view);
         slot.resolve = {};
-        if (resolve && resolve->faces == 1 && !xenos::IsDepthFormat(t.format)) slot.resolve.copies = 1u << i;
+        bool copy = resolve && SceneCopy(resolve->width, resolve->height, resolve->faces);
+        if (copy && !xenos::IsDepthFormat(t.format)) slot.resolve.copies = 1u << i;
         // one held at 1x is read as a title texture
         if (resolve && resolve->faces == 1 && (resolve->scale != 1 || scale_ == 1)) {
             float scale = resolve->half_centres ? 1 : resolve->scale;

@@ -25,6 +25,8 @@ inline uint32_t TitleSamples(uint64_t host, float scale) {
 }
 
 inline bool LookupResolve(uint32_t w, uint32_t h) { return (w < h ? w : h) <= 32; }
+// a lookup table is read by colour, not by screen position
+inline bool SceneCopy(uint32_t w, uint32_t h, uint32_t faces) { return faces == 1 && !LookupResolve(w, h); }
 inline bool HeldResolve(uint32_t w, uint32_t h, const Rect& rect, bool depth) {
     uint32_t rw = uint32_t(rect.x2 - rect.x1);
     uint32_t rh = uint32_t(rect.y2 - rect.y1);

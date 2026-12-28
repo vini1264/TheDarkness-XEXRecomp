@@ -1838,7 +1838,8 @@ void D3D11Backend::BindTextures(const State& s, const ShaderInfo& info, ShaderSt
             kept.swizzle = Swizzle(t);
             kept.sampler = Sampler(b, fetch);
             kept.resolve = {};
-            if (resolve && resolve->faces == 1 && !xenos::IsDepthFormat(t.format)) kept.resolve.copies = 1u << i;
+            bool copy = resolve && SceneCopy(resolve->width, resolve->height, resolve->faces);
+            if (copy && !xenos::IsDepthFormat(t.format)) kept.resolve.copies = 1u << i;
             // one held at 1x is read as a title texture
             if (resolve && resolve->faces == 1 && (resolve->scale != 1 || scale_ == 1)) {
                 float scale = resolve->half_centres ? 1 : resolve->scale;
