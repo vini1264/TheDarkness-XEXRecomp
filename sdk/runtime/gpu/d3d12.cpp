@@ -322,12 +322,14 @@ struct Shown {
     float shift = 0;
     bool planar = false;
     bool soft = false;    // Resolved::soft
+    bool copy = false;    // a resolve, held at 1x or not
 };
 
 struct ResolveShift {
     uint32_t slots = 0;
     uint32_t point = 0;
     uint32_t depth = 0;  // of point, depth textures (DrawConstants::depth_ps)
+    uint32_t copies = 0;  // colour resolves, held ones too (DrawConstants::copies_ps)
     float shift = 0;
     uint32_t screens = 0;  // of slots, colour resolves past scale 1
     uint32_t soft = 0;     // of screens, Resolved::soft ones
@@ -441,7 +443,7 @@ struct PipelineKey {
 };
 
 // cache/pipelines.bin: header, then record + DXIL per pipeline
-constexpr uint32_t kPipelineCacheMagic = 0x34505358;
+constexpr uint32_t kPipelineCacheMagic = 0x35505358;
 struct PipelineRecord {
     PipelineKey key;
     uint32_t vs_size = 0;
@@ -2926,7 +2928,7 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
         // whole pixel centres: host texel i holds title position i / s
         float shift = r.faces > 1 || r.half_centres ? 0 : (r.scale - 1) / 2;
         bool title = r.scale == 1 && scale_ != 1;
-        return {r.res.Get(), &r.state, shift, r.faces == 1 && !title, r.soft};
+        return {r.res.Get(), &r.state, shift, r.faces == 1 && !title, r.soft, r.faces == 1};
     }
     Texture* tex = FrameTexture(fetch, t);
     if (tex && tex->swap) tex = tex->swap;
@@ -3104,6 +3106,8 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
             t.shown[i] = FillTextureView(b, t.fetch[i], ViewCpu(t.table + first + i), stage, i);
             D3D12_SAMPLER_DESC d = SamplerDesc(b, t.fetch[i]);
             t.samplers[i] = SamplerRun(&d, 1);
+            if (t.shown[i].copy && !xenos::IsDepthFormat(xenos::DecodeTextureFetch(t.fetch[i]).format))
+                t.resolves.copies |= 1u << i;
             if (t.shown[i].planar) {
                 bool point = D3D12_DECODE_MIN_FILTER(d.Filter) == D3D12_FILTER_TYPE_POINT &&
                              D3D12_DECODE_MAG_FILTER(d.Filter) == D3D12_FILTER_TYPE_POINT;
@@ -4063,6 +4067,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& given) {
     c.resolve_shift = L().draw_resolves[1].shift;
     c.point_ps = L().draw_resolves[1].point;
     c.depth_ps = L().draw_resolves[1].depth;
+    c.copies_ps = L().draw_resolves[1].copies;
     bool soft = WidenTaps(L().draw_resolves[1], ps_info.taps, bound.w, bound.h, c);
     if (bound.rt) {
         bound.rt->draws++;

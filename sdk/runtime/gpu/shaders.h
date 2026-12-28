@@ -187,6 +187,8 @@ struct DrawConstants {
     uint32_t float10;  // a bit per 2_10_10_10_FLOAT target, clamped to its range
     uint32_t blur_ps;  // of wide_ps: 1:1 reads average their title texel
     float centre_shift;  // (scale - 1) / 2
+    uint32_t copies_ps;  // colour resolves, those held at 1x too
+    uint32_t spare[3];
     RuntimeOptions runtime;
 };
 

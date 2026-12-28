@@ -331,18 +331,21 @@ const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s, 
     return (title * s + 0.5 + q) / size + back;
 }
 )";
-// 1:1 title copies read each texel at its centre when scaled
-const char* kTitleTexel = R"(float2 TitleTexel(float2 uv, float2 size) {
+// 1:1 title copies and shrinking scene copies read at the title pixel's centre
+const char* kTitleTexel = R"(float2 TitleTexel(float2 uv, float2 size, bool resolved, bool copy) {
     float2 dx = ddx_fine(uv);
     float2 dy = ddy_fine(uv);
     float k = g_vpos_scale;
     float e = k * 1e-3;
-    bool one = k != 1 && abs(abs(dx.x * size.x) - k) < e && abs(abs(dy.y * size.y) - k) < e &&
-               abs(dx.y * size.y) < e && abs(dy.x * size.x) < e;
+    bool level = k != 1 && abs(dx.y * size.y) < e && abs(dy.x * size.x) < e;
+    // title texels a title pixel
+    float2 span = abs(float2(dx.x, dy.y) * size) / (resolved ? 1 : k);
+    bool one = !resolved && all(abs(span - 1) < 1e-3);
+    bool shrinks = copy && k < 1 && min(span.x, span.y) > 1.5;
     float2 at = floor(g_pixel);
     float2 pos = at + 0.5 + g_centre_shift;
     float2 d = (floor(pos * k + 1e-3) + 0.5) / k - pos;
-    return one ? uv + dx * d.x + dy * d.y : uv;
+    return level && (one || shrinks) ? uv + dx * d.x + dy * d.y : uv;
 }
 )";
 // the console's gamma: four straight pieces, 10 bits out
@@ -395,6 +398,8 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     uint g_float10;
     uint g_blur_ps;
     float g_centre_shift;
+    uint g_copies_ps;
+    uint3 g_spare;
     uint4 g_vs_link;
     uint4 g_vs_exp[4];
     uint4 g_ps_exp[4];
@@ -1198,7 +1203,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
                 std::string point = F("PointTexel(uv, size, 2 * h + 1, q, g_depth_ps >> %u & 1)", t);
                 Line(F("uv = (g_point_ps >> %u & 1) ? %s : uv - (h - q) / size;", t, point.c_str()));
             }
-            Line(F("uv = (g_resolved_ps >> %u & 1) ? uv : TitleTexel(uv, size);", t));
+            Line(F("uv = TitleTexel(uv, size, g_resolved_ps >> %u & 1, g_copies_ps >> %u & 1);", t, t));
         } else {
             if (f.Unnormalized() && !cube) Line("uv /= size;");
             if (!cube && (ox || oy || oz)) {

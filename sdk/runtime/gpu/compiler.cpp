@@ -35,7 +35,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 // raise when the translator's output changes
-constexpr uint64_t kCacheVersion = 4;
+constexpr uint64_t kCacheVersion = 5;
 constexpr uint64_t kCheckSeed = 0x5EC0D0C4EC4ull;  // second hash, so a key collision is a miss
 constexpr uint32_t kShaderMagic[kShaderTargets] = {0x4C495844, 0x43425844, 0x56525053};
 // raise one when its compiled code changes for the same HLSL

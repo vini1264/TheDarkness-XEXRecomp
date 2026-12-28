@@ -1838,6 +1838,7 @@ void D3D11Backend::BindTextures(const State& s, const ShaderInfo& info, ShaderSt
             kept.swizzle = Swizzle(t);
             kept.sampler = Sampler(b, fetch);
             kept.resolve = {};
+            if (resolve && resolve->faces == 1 && !xenos::IsDepthFormat(t.format)) kept.resolve.copies = 1u << i;
             // one held at 1x is read as a title texture
             if (resolve && resolve->faces == 1 && (resolve->scale != 1 || scale_ == 1)) {
                 float scale = resolve->half_centres ? 1 : resolve->scale;
@@ -2283,6 +2284,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     c.resolve_shift = draw_resolves_.shift;
     c.point_ps = draw_resolves_.point;
     c.depth_ps = draw_resolves_.depth;
+    c.copies_ps = draw_resolves_.copies;
     BindConstants(s, c, bound.rt, k.blend[0]);
     g_perf.draws++;
 
