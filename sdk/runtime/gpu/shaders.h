@@ -126,6 +126,7 @@ struct ShaderHooks {
     virtual std::string Pixel(std::string hlsl, uint8_t /*variant*/) const { return hlsl; }
 };
 inline const ShaderHooks* g_shader_hooks = nullptr;
+inline bool g_gamma_textures = true;  // off when the title samples none: no check at each fetch
 
 // DXBC: swizzles in b4; empty layouts read them from b3
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,

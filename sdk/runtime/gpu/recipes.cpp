@@ -15,6 +15,7 @@
 #include "app/app.h"
 #include "core/log.h"
 #include "gpu/compiler.h"
+#include "gpu/embedded.h"
 
 namespace gpu {
 namespace {
@@ -72,7 +73,7 @@ struct MicrocodeRecord {
 std::filesystem::path CacheFile(const wchar_t* name, const std::wstring& suffix) {
     return app::ExeDir() / "cache" / (name + suffix + L".bin");
 }
-std::filesystem::path ShareFile(const wchar_t* name) { return ShareDir() / (name + std::wstring(L"_all.bin")); }
+std::filesystem::path StoreFile(const wchar_t* name) { return CacheDir() / (name + std::wstring(L"_all.bin")); }
 
 std::vector<char> ReadAll(const std::filesystem::path& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -88,6 +89,15 @@ uint32_t U32(const char* p) {
     std::memcpy(&v, p, 4);
     return v;
 }
+
+struct Source {
+    ShaderStage stage;
+    std::vector<uint32_t> code;
+    int8_t vpos_reg;
+};
+std::mutex g_sources_lock;
+std::deque<Source> g_sources;
+std::unordered_set<uint64_t> g_source_keys;
 
 }  // namespace
 
@@ -114,18 +124,20 @@ void Recipes::Add(Recipe r) {
     k = Hash64(&r.ps_opt, sizeof(r.ps_opt), k ^ r.ps);
     k = Hash64(&r.state, sizeof(r.state), k);
     if (!recorded_.insert(k).second) return;
-    if (recipes_file_.is_open()) {
-        WriteMicrocode(r.vs);
-        if (r.ps) WriteMicrocode(r.ps);
-        microcode_file_.flush();
-        recipes_file_.write(reinterpret_cast<const char*>(&r.vs), 8);
-        recipes_file_.write(reinterpret_cast<const char*>(&r.ps), 8);
-        recipes_file_.write(reinterpret_cast<const char*>(&r.vs_opt), sizeof(r.vs_opt));
-        recipes_file_.write(reinterpret_cast<const char*>(&r.ps_opt), sizeof(r.ps_opt));
-        recipes_file_.write(reinterpret_cast<const char*>(&r.state), sizeof(r.state));
-        recipes_file_.flush();
-    }
+    if (recipes_file_.is_open()) Write(r);
     recipes_.push_back(std::move(r));
+}
+
+void Recipes::Write(const Recipe& r) {
+    WriteMicrocode(r.vs);
+    if (r.ps) WriteMicrocode(r.ps);
+    microcode_file_.flush();
+    recipes_file_.write(reinterpret_cast<const char*>(&r.vs), 8);
+    recipes_file_.write(reinterpret_cast<const char*>(&r.ps), 8);
+    recipes_file_.write(reinterpret_cast<const char*>(&r.vs_opt), sizeof(r.vs_opt));
+    recipes_file_.write(reinterpret_cast<const char*>(&r.ps_opt), sizeof(r.ps_opt));
+    recipes_file_.write(reinterpret_cast<const char*>(&r.state), sizeof(r.state));
+    recipes_file_.flush();
 }
 
 // old per-renderer files converted; false drops a recipe
@@ -191,8 +203,32 @@ void Recipes::ReadOld(const wchar_t* suffix, uint32_t state_bytes,
     }
 }
 
+// the executable's recipes, with the microcode of the title's files
+void Recipes::ReadEmbedded() {
+    {
+        std::lock_guard lock(g_sources_lock);
+        for (const Source& s : g_sources) {
+            uint64_t hash = Hash64(s.code.data(), s.code.size() * 4);
+            microcode_.try_emplace(hash, Microcode{s.stage, s.code});
+            written_.insert(hash);
+        }
+    }
+    const Embedded& own = EmbeddedCache();
+    for (size_t i = 0; i < own.recipe_count; i++) {
+        const EmbeddedRecipe& e = own.recipes[i];
+        if (!microcode_.count(e.vs) || (e.ps && !microcode_.count(e.ps))) continue;
+        Recipe r;
+        r.vs = e.vs;
+        r.ps = e.ps;
+        r.ps_opt.alpha_test = e.alpha_test;
+        r.ps_opt.vpos_reg = e.vpos_reg;
+        r.state = own.states[e.state];
+        Add(std::move(r));
+    }
+}
+
 void Recipes::ReadFiles() {
-    std::vector<char> file = ReadAll(ShareFile(L"microcode"));
+    std::vector<char> file = ReadAll(StoreFile(L"microcode"));
     size_t at = 4;
     if (file.size() >= at && U32(file.data()) == kMicrocodeMagic) {
         while (file.size() - at >= sizeof(MicrocodeRecord)) {
@@ -207,7 +243,7 @@ void Recipes::ReadFiles() {
             at += sizeof(r) + bytes;
         }
     }
-    file = ReadAll(ShareFile(L"recipes"));
+    file = ReadAll(StoreFile(L"recipes"));
     const size_t opt = sizeof(ShaderOptions);
     if (file.size() >= 12 && U32(file.data()) == kRecipeMagic && U32(&file[4]) == sizeof(RecipeState) &&
         U32(&file[8]) == opt) {
@@ -268,18 +304,15 @@ std::vector<Recipes::Recipe> Recipes::Load(ShaderTarget target) {
     std::lock_guard lock(lock_);
     if (!read_) {
         read_ = true;
+        ReadEmbedded();
+        size_t embedded = recipes_.size();
         ReadFiles();
-        std::vector<Recipe> loaded = std::move(recipes_);
-        recipes_ = {};
-        recorded_.clear();
-        std::error_code ec;
-        std::filesystem::create_directories(ShareDir(), ec);
-        microcode_file_.open(ShareFile(L"microcode"), std::ios::binary | std::ios::trunc);
+        microcode_file_.open(StoreFile(L"microcode"), std::ios::binary | std::ios::trunc);
         microcode_file_.write(reinterpret_cast<const char*>(&kMicrocodeMagic), 4);
-        recipes_file_.open(ShareFile(L"recipes"), std::ios::binary | std::ios::trunc);
+        recipes_file_.open(StoreFile(L"recipes"), std::ios::binary | std::ios::trunc);
         const uint32_t header[3] = {kRecipeMagic, uint32_t(sizeof(RecipeState)), uint32_t(sizeof(ShaderOptions))};
         recipes_file_.write(reinterpret_cast<const char*>(header), sizeof(header));
-        for (Recipe& r : loaded) Add(std::move(r));
+        for (size_t i = embedded; i < recipes_.size(); i++) Write(recipes_[i]);
     }
     std::vector<Recipe> out = recipes_;
     for (Recipe& r : out) {
@@ -303,7 +336,7 @@ std::vector<Recipes::Built> Recipes::Build(const std::vector<Recipe>& recipes, S
             if (added) {
                 const Microcode& m = microcode_.at(hash);
                 code.try_emplace(hash, m);
-                built.push_back({hash, m.stage, &opt, {}});
+                built.push_back({hash, m.stage, &opt, {}, {}});
             }
             return it->second;
         };
@@ -320,7 +353,8 @@ std::vector<Recipes::Built> Recipes::Build(const std::vector<Recipe>& recipes, S
         ShaderInfo info;
         std::string hlsl = TranslateShader(m.stage, m.code.data(), m.code.size(), *b.opt, info, target);
         const wchar_t* profile = m.stage == ShaderStage::Vertex ? vs_profile : ps_profile;
-        if (FindHlsl(hlsl, profile, b.code, target)) return;
+        b.key = KeyHlsl(hlsl, profile);
+        if (FindDxil(b.key, b.code, target)) return;
         made++;
         if (!CompileHlsl(hlsl, profile, b.code, target)) b.code.clear();
     });
@@ -345,11 +379,6 @@ void Recipes::Record(const Shader* vs, const ShaderOptions& vs_opt, const Shader
 
 namespace {
 
-struct Source {
-    ShaderStage stage;
-    std::vector<uint32_t> code;
-    int8_t vpos_reg;
-};
 struct Renderer {
     const char* name;
     ShaderTarget target;
@@ -377,9 +406,6 @@ struct Precompiler {
     std::atomic<size_t> failed = 0;
     std::chrono::steady_clock::time_point start;
 };
-std::mutex g_sources_lock;
-std::deque<Source> g_sources;
-std::unordered_set<uint64_t> g_source_keys;
 std::vector<std::shared_ptr<Precompiler>> g_precompilers;
 
 void QueueSource(const std::shared_ptr<Precompiler>& p, const Source& s) {
@@ -403,7 +429,7 @@ void QueueSource(const std::shared_ptr<Precompiler>& p, const Source& s) {
     });
 }
 
-std::filesystem::path PreparedFile() { return ShareDir() / "shaders_prepared.txt"; }
+std::filesystem::path PreparedFile() { return CacheDir() / "shaders_prepared.txt"; }
 uint64_t SourcesKey() {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -443,7 +469,7 @@ void PrecompileSources(ShaderTarget target) {
     for (const Source& s : g_sources) QueueSource(p, s);
 }
 
-std::vector<SourceBuild> MissingSourceBuilds(unsigned threads) {
+std::vector<SourceBuild> SourceBuilds(unsigned threads, bool missing) {
     std::vector<const Source*> sources;
     {
         std::lock_guard lock(g_sources_lock);
@@ -451,7 +477,7 @@ std::vector<SourceBuild> MissingSourceBuilds(unsigned threads) {
     }
     size_t count = sources.size() * std::size(kRenderers);
     std::vector<SourceBuild> builds(count);
-    std::vector<uint8_t> missing(count);
+    std::vector<uint8_t> wanted(count, 1);
     std::atomic<size_t> next = 0;
     auto work = [&] {
         for (size_t i; (i = next++) < count;) {
@@ -464,7 +490,7 @@ std::vector<SourceBuild> MissingSourceBuilds(unsigned threads) {
             b.profile = s.stage == ShaderStage::Vertex ? r.vs_profile : r.ps_profile;
             b.hlsl = TranslateShader(s.stage, s.code.data(), s.code.size(), OptionsFor(r, s), info, r.target);
             std::vector<uint8_t> code;
-            missing[i] = !FindHlsl(b.hlsl, b.profile, code, r.target);
+            if (missing) wanted[i] = !FindHlsl(b.hlsl, b.profile, code, r.target);
         }
     };
     std::vector<std::thread> pool;
@@ -473,7 +499,7 @@ std::vector<SourceBuild> MissingSourceBuilds(unsigned threads) {
     for (std::thread& t : pool) t.join();
     std::vector<SourceBuild> out;
     for (size_t i = 0; i < count; i++) {
-        if (missing[i]) out.push_back(std::move(builds[i]));
+        if (wanted[i]) out.push_back(std::move(builds[i]));
     }
     return out;
 }

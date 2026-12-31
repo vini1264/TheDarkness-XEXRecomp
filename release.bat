@@ -24,4 +24,4 @@ del /q "%OUT%\compiler\*.dll" 2>nul
 for %%f in (msvcp140 vcruntime140) do copy /y "%VCRUNTIME%\%%f.dll" "%OUT%\compiler\" >nul
 rem the shader compiler DLLs, and the compiler folder without its work folder: no game code goes in the zip, the
 rem first start builds it
-7z a "%GAME_EXE%.zip" ".\%OUT%\%GAME_EXE%.exe" ".\%OUT%\dxcompiler.dll" ".\%OUT%\dxil.dll" ".\%OUT%\avcodec-*.dll" ".\%OUT%\avutil-*.dll" ".\%OUT%\swresample-*.dll" ".\%OUT%\FFmpeg-LICENSE.txt" ".\%OUT%\release\assets" ".\%OUT%\compiler" .\%OUT%\share "%SDK%\THIRD_PARTY.txt" "%D3DCOMPILER%" "%VCRUNTIME%\msvcp140.dll" "%VCRUNTIME%\vcruntime140.dll" "%VCRUNTIME%\vcruntime140_1.dll" -xr!work
+7z a "%GAME_EXE%.zip" ".\%OUT%\%GAME_EXE%.exe" ".\%OUT%\dxcompiler.dll" ".\%OUT%\dxil.dll" ".\%OUT%\avcodec-*.dll" ".\%OUT%\avutil-*.dll" ".\%OUT%\swresample-*.dll" ".\%OUT%\FFmpeg-LICENSE.txt" ".\%OUT%\release\assets" ".\%OUT%\compiler" "%SDK%\THIRD_PARTY.txt" "%D3DCOMPILER%" "%VCRUNTIME%\msvcp140.dll" "%VCRUNTIME%\vcruntime140.dll" "%VCRUNTIME%\vcruntime140_1.dll" -xr!work

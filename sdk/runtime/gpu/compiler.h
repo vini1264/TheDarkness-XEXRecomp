@@ -37,7 +37,7 @@ void BoostBuilds(uint32_t ms);
 
 // 0 when none
 uint64_t ShaderCacheBytes(ShaderTarget target);
-std::filesystem::path ShareDir();
+std::filesystem::path CacheDir();
 
 uint64_t Hash64(const void* data, size_t n, uint64_t seed = 0);
 

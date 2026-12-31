@@ -417,6 +417,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     app::FindLanguages(game);
     if (!app::PrepareGameCode(game)) return 1;
     if (!capture.empty()) return MixDropped(capture);
+    gpu::g_gamma_textures = !app::kGame.no_gamma_textures;
     app::PrepareShaders(game);
 
     app::HoldHandedFrame();

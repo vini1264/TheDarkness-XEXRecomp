@@ -254,6 +254,55 @@ function(add_xex_modules target config game_dir)
     endforeach()
 endfunction()
 
+# The game's shaders ([xex] shader_files and the xex) to generated/<game>/shader_cache.cpp, part of the executable
+function(add_xex_shaders target config xex)
+    set(tool xex_shaders)
+    if(TARGET ${tool})
+        set(tool xex_shaders_${target})  # the generated headers are the image's
+    endif()
+    file(GLOB sources CONFIGURE_DEPENDS ${XEX_SDK_DIR}/tools/shaders/*.cpp ${XEX_SDK_DIR}/runtime/xex/*.cpp)
+    set(runtime ${XEX_SDK_DIR}/runtime)
+    add_executable(${tool} ${sources} ${runtime}/gpu/shaders.cpp ${runtime}/gpu/compiler.cpp ${runtime}/gpu/recipes.cpp
+        ${runtime}/gpu/embedded.cpp ${runtime}/xdk/shader_files.cpp ${runtime}/kernel/crypto.cpp)
+    add_dependencies(${tool} recompile_${target})
+    target_include_directories(${tool} PRIVATE ${runtime} ${GEN})
+    target_compile_options(${tool} PRIVATE -fno-strict-aliasing)
+    target_compile_definitions(${tool} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(${tool} PRIVATE tomlplusplus::tomlplusplus d3dcompiler ole32)
+    add_custom_command(TARGET ${tool} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XEX_DXC_DIR}/dxcompiler.dll ${XEX_DXC_DIR}/dxil.dll
+                $<TARGET_FILE_DIR:${tool}>)
+
+    xex_assets_dir(assets ${config})
+    set(files)
+    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} text)
+    if(text MATCHES "\nshader_files *= *\\[([^]]*)\\]")
+        string(REGEX MATCHALL "\"[^\"]+\"" paths "${CMAKE_MATCH_1}")
+        foreach(path ${paths})
+            string(REPLACE "\"" "" path ${path})
+            if(EXISTS ${assets}/${path})
+                list(APPEND files ${assets}/${path})
+            endif()
+        endforeach()
+    endif()
+    set(pipelines ${CMAKE_CURRENT_SOURCE_DIR}/config/pipelines.txt)
+    if(EXISTS ${pipelines})
+        list(APPEND files ${pipelines})
+    endif()
+    # its folder keeps what is compiled, so later builds only do what changed
+    add_custom_command(
+        OUTPUT ${GEN}/shader_cache.stamp
+        BYPRODUCTS ${GEN}/shader_cache.cpp
+        COMMAND ${tool} --config ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} --assets ${assets} --xex ${xex}
+                --pipelines ${pipelines} --folder ${CMAKE_BINARY_DIR}/shaders_${target} --out ${GEN}/shader_cache.cpp
+        COMMAND ${CMAKE_COMMAND} -E touch ${GEN}/shader_cache.stamp
+        DEPENDS ${tool} ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} ${xex} ${files}
+        COMMENT "Building the game's shaders, some minutes the first time"
+        USES_TERMINAL VERBATIM)
+    add_custom_target(shaders_${target} DEPENDS ${GEN}/shader_cache.stamp)
+    set_source_files_properties(${GEN}/shader_cache.cpp PROPERTIES GENERATED TRUE COMPILE_OPTIONS "-O0;-g0")
+endfunction()
+
 # One executable per image, its game code in <target>.dll
 function(add_xex_image target xex config partitions game_dir)
     set(GEN ${CMAKE_CURRENT_SOURCE_DIR}/generated/${game_dir})
@@ -292,9 +341,10 @@ function(add_xex_image target xex config partitions game_dir)
     file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/${game_dir}/*.cpp)
     # bodies the executable calls and the xex's SHA-1
     set_source_files_properties(${GEN}/host_bodies.cpp ${GEN}/image_sha1.cpp PROPERTIES GENERATED TRUE)
+    add_xex_shaders(${target} ${config} ${xex_file})
     add_executable(${target} WIN32 ${XEX_RUNTIME_SOURCES} ${XEX_HOST_SOURCES} ${GAME_SOURCES} ${XEX_IMGUI_SOURCES}
-        ${GEN}/image_sha1.cpp ${GEN}/host_bodies.cpp)
-    add_dependencies(${target} recompile_${target} compiler_files)
+        ${GEN}/image_sha1.cpp ${GEN}/host_bodies.cpp ${GEN}/shader_cache.cpp)
+    add_dependencies(${target} recompile_${target} shaders_${target} compiler_files)
     # the import library goes to the compiler folder
     set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON ARCHIVE_OUTPUT_DIRECTORY ${XEX_COMPILER_DIR})
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XEX_SDK_DIR}/runtime ${GEN})

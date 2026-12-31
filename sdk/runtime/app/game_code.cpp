@@ -1016,7 +1016,7 @@ void PrepareShaders(const GameFiles& game) {
     if (gpu::SourcesPrepared()) return;
     int64_t start = NowMs();
     g_shaders.threads = ShaderThreads();
-    std::vector<gpu::SourceBuild> builds = gpu::MissingSourceBuilds(g_shaders.threads);
+    std::vector<gpu::SourceBuild> builds = gpu::SourceBuilds(g_shaders.threads, true);
     LOGR("Shaders: %zu builds missing for the three renderers, found in %lld ms", builds.size(),
          static_cast<long long>(NowMs() - start));
     if (builds.empty()) {

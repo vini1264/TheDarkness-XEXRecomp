@@ -6,7 +6,6 @@
 #include <cstdarg>
 #include <cstdio>
 
-#include "app/app.h"
 #include "gpu/backend.h"
 
 namespace gpu {
@@ -1257,7 +1256,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             static const char kC[] = "xyzw";
             Line(F("uint fx = %s[%u].%c >> %u & 0xffff;", Pixel() ? "g_ps_exp" : "g_vs_exp", t >> 3, kC[(t >> 1) & 3],
                    (t & 1) * 16));
-            if (!app::kGame.no_gamma_textures) Line("[branch] if (fx >> 12) ft = Linear(ft, fx >> 12);");
+            if (g_gamma_textures) Line("[branch] if (fx >> 12) ft = Linear(ft, fx >> 12);");
             Line("ft *= ExpScale(fx);");
         }
         bool flagged = Pixel() && planar && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
@@ -1525,7 +1524,7 @@ void CommitAlu() {
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
     if (hooked_) s += Hooks().Helpers();
     if (resolve_fetches_) s += std::string(kPointTexel) + kTitleTexel + (kWideTaps ? kWideTap : "");
-    if (!info_.textures.empty() && !app::kGame.no_gamma_textures) s += kLinear;
+    if (!info_.textures.empty() && g_gamma_textures) s += kLinear;
     if (Barycentric()) s += kGradients;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};

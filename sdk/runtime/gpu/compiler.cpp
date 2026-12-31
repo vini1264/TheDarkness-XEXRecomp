@@ -27,6 +27,7 @@
 
 #include "app/app.h"
 #include "core/log.h"
+#include "gpu/embedded.h"
 
 namespace gpu {
 
@@ -43,16 +44,10 @@ constexpr uint32_t kFileVersions[kShaderTargets] = {kCacheVersion, kCacheVersion
 const wchar_t* const kShaderFiles[kShaderTargets] = {L"shaders.bin", L"shaders_dxbc.bin", L"shaders_spirv.bin"};
 constexpr uint64_t kMaxShaderFile = 2ull << 30;  // started over past this
 
-// cache\shaders.bin: header, then Record + code per shader
+// cache\shaders.bin: header, then ShaderRecord + code for each shader the executable lacks
 struct FileHeader {
     uint32_t magic;
     uint32_t version;
-};
-struct Record {
-    uint64_t key;
-    uint64_t check;
-    uint32_t size;
-    uint32_t sum;
 };
 
 struct Shaders {
@@ -375,50 +370,55 @@ void Append(HANDLE h, const void* p, size_t n) {
     WriteFile(h, p, DWORD(n), &done, &at);
 }
 
-size_t Index(Shaders& s) {
-    FileHeader want{kShaderMagic[size_t(s.target)], kFileVersions[size_t(s.target)]};
-    if (s.data.size() < sizeof(want) || std::memcmp(s.data.data(), &want, sizeof(want)) != 0) return 0;
-    size_t good = sizeof(want);
-    while (s.data.size() - good >= sizeof(Record)) {
-        Record r;
-        std::memcpy(&r, s.data.data() + good, sizeof(r));
-        size_t at = good + sizeof(r);
-        if (r.size > s.data.size() - at || uint32_t(Hash64(s.data.data() + at, r.size)) != r.sum) break;
-        s.index[r.key] = {r.check, at, r.size};
-        good = at + r.size;
+// the records from at on, up to a broken one
+size_t Index(Shaders& s, size_t at) {
+    while (s.data.size() - at >= sizeof(ShaderRecord)) {
+        ShaderRecord r;
+        std::memcpy(&r, s.data.data() + at, sizeof(r));
+        size_t code = at + sizeof(r);
+        if (r.size > s.data.size() - code || uint32_t(Hash64(s.data.data() + code, r.size)) != r.sum) break;
+        s.index[r.key] = {r.check, code, r.size};
+        at = code + r.size;
     }
-    return good;
+    return at;
 }
 
 void Open(Shaders& s) {
     s.opened = true;
-    std::filesystem::path path = ShareDir() / kShaderFiles[size_t(s.target)];
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
+    const EmbeddedShaders& own = EmbeddedCache().shaders[size_t(s.target)];
+    if (own.size && !Unpack(own.data, own.packed, s.data, own.size)) s.data.clear();
+    s.data.resize(Index(s, 0));
+    size_t embedded = s.index.size();
+
+    std::filesystem::path path = CacheDir() / kShaderFiles[size_t(s.target)];
     s.file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (s.file == INVALID_HANDLE_VALUE) {
         LOGE("shader cache: %s cannot be opened (%lu)", path.string().c_str(), GetLastError());
         return;
     }
-    size_t good = ReadAll(s.file, s.data) ? Index(s) : 0;
-    if (good < s.data.size() || !good) {
+    const FileHeader want{kShaderMagic[size_t(s.target)], kFileVersions[size_t(s.target)]};
+    std::vector<uint8_t> file;
+    size_t good = 0;
+    if (ReadAll(s.file, file) && file.size() >= sizeof(want) && !std::memcmp(file.data(), &want, sizeof(want))) {
+        size_t start = s.data.size();
+        s.data.insert(s.data.end(), file.begin() + sizeof(want), file.end());
+        s.data.resize(Index(s, start));
+        good = sizeof(want) + s.data.size() - start;
+    }
+    if (good < file.size()) {
         LARGE_INTEGER end;
         end.QuadPart = LONGLONG(good);
         SetFilePointerEx(s.file, end, nullptr, FILE_BEGIN);
         SetEndOfFile(s.file);
-        s.data.resize(good);
     }
-    if (!good) {
-        s.index.clear();
-        FileHeader fh{kShaderMagic[size_t(s.target)], kFileVersions[size_t(s.target)]};
-        Append(s.file, &fh, sizeof(fh));
-    }
-    LOGR("shader cache %ls: %zu shaders, %.1f MB", kShaderFiles[size_t(s.target)], s.index.size(), good / 1048576.0);
+    if (!good) Append(s.file, &want, sizeof(want));
+    LOGR("shader cache %ls: %zu shaders in the executable, %zu more in the file, %.1f MB",
+         kShaderFiles[size_t(s.target)], embedded, s.index.size() - embedded, s.data.size() / 1048576.0);
 }
 
 void Add(ShaderTarget target, uint64_t key, uint64_t check, const std::vector<uint8_t>& dxil) {
-    Record r{key, check, uint32_t(dxil.size()), uint32_t(Hash64(dxil.data(), dxil.size()))};
+    ShaderRecord r{key, check, uint32_t(dxil.size()), uint32_t(Hash64(dxil.data(), dxil.size()))};
     Shaders& s = S(target);
     std::lock_guard lock(s.lock);
     size_t at = s.data.size();
@@ -563,26 +563,28 @@ bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<ui
 
 uint64_t ShaderCacheBytes(ShaderTarget target) {
     std::error_code ec;
-    uint64_t bytes = std::filesystem::file_size(ShareDir() / kShaderFiles[size_t(target)], ec);
+    uint64_t bytes = std::filesystem::file_size(CacheDir() / kShaderFiles[size_t(target)], ec);
     return ec ? 0 : bytes;
 }
 
-std::filesystem::path ShareDir() {
+std::filesystem::path CacheDir() {
     static const std::filesystem::path dir = [] {
-        std::filesystem::path share = app::ExeDir() / "share";
         std::filesystem::path cache = app::ExeDir() / "cache";
+        std::filesystem::path share = app::ExeDir() / "share";  // where earlier versions kept these
         std::error_code ec;
-        std::filesystem::create_directories(share, ec);
-        const wchar_t* const moved[] = {L"shaders.bin",      L"shaders_dxbc.bin",  L"shaders_spirv.bin",
-                                        L"recipes_all.bin",  L"microcode_all.bin", L"shaders_prepared.txt"};
-        size_t count = 0;
-        for (const wchar_t* name : moved) {
-            if (!std::filesystem::exists(cache / name, ec) || std::filesystem::exists(share / name, ec)) continue;
-            std::filesystem::rename(cache / name, share / name, ec);
-            if (!ec) count++;
+        std::filesystem::create_directories(cache, ec);
+        for (const wchar_t* name : {L"recipes_all.bin", L"microcode_all.bin"}) {
+            if (!std::filesystem::exists(cache / name, ec)) std::filesystem::rename(share / name, cache / name, ec);
         }
-        if (count) LOGR("shaders: %zu files moved from cache to share", count);
-        return share;
+        const bool embedded = EmbeddedCache().shaders[0].size != 0;
+        for (const wchar_t* name : kShaderFiles) {
+            if (embedded) std::filesystem::remove(share / name, ec);
+            else if (!std::filesystem::exists(cache / name, ec))
+                std::filesystem::rename(share / name, cache / name, ec);
+        }
+        std::filesystem::remove(share / "shaders_prepared.txt", ec);
+        std::filesystem::remove(share, ec);  // only when empty
+        return cache;
     }();
     return dir;
 }

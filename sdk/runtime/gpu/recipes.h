@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "gpu/compiler.h"
 #include "gpu/shader_object.h"
 #include "gpu/shaders.h"
 
@@ -49,6 +50,7 @@ public:
         uint64_t hash = 0;
         ShaderStage stage = ShaderStage::Vertex;
         const ShaderOptions* opt = nullptr;
+        HlslKey key;
         std::vector<uint8_t> code;
     };
     using Runner = std::function<void(size_t count, const std::function<void(size_t)>& job)>;
@@ -65,10 +67,12 @@ private:
         ShaderStage stage;
         std::vector<uint32_t> code;
     };
+    void ReadEmbedded();
     void ReadFiles();
     void ReadOld(const wchar_t* suffix, uint32_t state_bytes,
                  const std::function<bool(const char* old, RecipeState& state)>& convert);
     void Add(Recipe r);
+    void Write(const Recipe& r);
     void WriteMicrocode(uint64_t hash);
 
     bool read_ = false;
@@ -92,7 +96,7 @@ struct SourceBuild {
     const wchar_t* profile;
     std::string hlsl;
 };
-std::vector<SourceBuild> MissingSourceBuilds(unsigned threads);
+std::vector<SourceBuild> SourceBuilds(unsigned threads, bool missing);  // missing: only what the caches lack
 bool RunSourceBuild(const SourceBuild& b);
 bool SourcesPrepared();
 void MarkSourcesPrepared();

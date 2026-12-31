@@ -55,12 +55,9 @@ if not exist config mkdir config
 
 rem game
 :game
-echo [3/3] Game code
+echo [3/3] Game code and shaders
 echo       first build recompiles %GAME_XEX%, expect 30 to 90 minutes ...
 cmake --build out\build\release || goto :fail
-rem the shader microcode and pipeline recipes shipped with the project, beside the exe; /d keeps a newer copy the
-rem game already wrote there
-if exist share\* xcopy /d /y /q /i share\* "%OUT%\share\" >nul || goto :fail
 
 echo.
 echo   %GAME_TITLE% built.
