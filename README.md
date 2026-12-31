@@ -34,7 +34,7 @@ The latest version of [TheDarkness-XEXRecomp](https://github.com/vini1264/TheDar
 - **Anisotropic filtering** - Up to 16x.
 - **Field of view** - Adjustable from 50 to 110 degrees (the game's default is 70).
 - **Motion blur** - Can be turned off (off by default).
-- **Background shader building** - Shaders compile without stalling the game. A shader cache (`share`) ships with the port, so most of them are ready from the start.
+- **Background shader building** - Shaders compile without stalling the game.
 - **Custom textures** - Load replacement textures from `textures\replacement`, or dump the game's textures to `textures\dumps` as PNG or DDS.
 - **Screenshots** - F12 saves a screenshot to the `screenshots` folder.
 
@@ -98,7 +98,7 @@ Place your extracted game data files in the `assets` folder. `default.xex` must 
 Install Visual Studio 2022 with **Desktop development with C++**, **C++ Clang tools for Windows** and **C++ CMake tools for Windows** (`build.bat` offers to add the last two).
 
 ### 4. Build the Project
-Run `build.bat`. The first build recompiles the game and takes a while. The exe is written to `out\build\release`, with the shader cache from the `share` folder beside it. The first run compiles the game's own shaders to D3D11, D3D12 and Vulkan.
+Run `build.bat`. The first build recompiles the game and it's shaders, takes a while. The exe is written to `out\build\release`.
 
 ### 5. Make a Release (optional)
 Run `release.bat` (needs [7-Zip](https://www.7-zip.org/) on the `PATH`). It writes `Darkness.zip` with the exe, the shader cache and an empty `assets` folder.
