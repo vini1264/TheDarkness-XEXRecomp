@@ -1707,17 +1707,10 @@ POut main(PIn i) {
     s += "    Run();\n";
     s += Hooks().Output();
     if (opt_.alpha_test) {
+        // no switch: it crashes AMD's Linux driver under Proton
         s += R"(    float a = oC[0].a;
-    bool shown = true;
-    switch (g_alpha_func) {
-        case 0: shown = false; break;
-        case 1: shown = a < g_alpha_ref; break;
-        case 2: shown = a == g_alpha_ref; break;
-        case 3: shown = a <= g_alpha_ref; break;
-        case 4: shown = a > g_alpha_ref; break;
-        case 5: shown = a != g_alpha_ref; break;
-        case 6: shown = a >= g_alpha_ref; break;
-    }
+    uint order = (a < g_alpha_ref ? 1 : 0) | (a == g_alpha_ref ? 2 : 0) | (a > g_alpha_ref ? 4 : 0);
+    bool shown = order != 0 ? (g_alpha_func & order) != 0 : (g_alpha_func & 5) == 5;
     if (!shown) discard;
 )";
     }
