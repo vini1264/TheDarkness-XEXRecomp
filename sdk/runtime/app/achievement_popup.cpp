@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -100,7 +101,11 @@ void PrepareUiAtlas() {
         LOGE("achievement pop-up: the UI atlas was built before its pictures were added");
         return;
     }
-    if (atlas->Fonts.empty()) atlas->AddFontDefault();
+    if (atlas->Fonts.empty()) {
+        ImFontConfig config;
+        config.SizePixels = std::round(13 * std::max(1.0f, float(Output().height) / 720));  // sharp on large screens
+        atlas->AddFontDefault(&config);
+    }
     wchar_t windows[MAX_PATH];
     UINT n = GetWindowsDirectoryW(windows, MAX_PATH);
     std::filesystem::path ttf = std::filesystem::path(std::wstring(windows, n)) / L"Fonts" / L"segoeui.ttf";

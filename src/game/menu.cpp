@@ -8,18 +8,23 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <iterator>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include <imgui.h>
-
 #include "app/app.h"
-#include "core/input.h"
 #include "audio/xaudio2.h"
+#include "core/input.h"
 #include "gpu/backend.h"
 #include "game/menu.h"
+#include "game/menu_panel.h"
 #include "game/options.h"
 
 namespace menu {
@@ -27,8 +32,9 @@ namespace menu {
 namespace {
 
 std::atomic<bool> g_open{false};
-std::atomic<int> g_capture{-1};  // -1 none
+std::atomic<int> g_capture{-1};  // the action waiting for its key, -1 none
 std::atomic<uint32_t> g_captured{0};  // 0xFFFF = Esc
+std::atomic<bool> g_capture_held{false};  // the picked key is still down
 
 // scan code of a key/button press, 0 otherwise
 uint32_t KeyOf(uint32_t msg, uintptr_t wp, intptr_t lp) {
@@ -47,364 +53,419 @@ uint32_t KeyOf(uint32_t msg, uintptr_t wp, intptr_t lp) {
     return 0;
 }
 
-// Key bindings window (Esc cancels)
-bool KeyWindow(bool& shown) {
-    static int cooldown = 0;  // ignore the capturing click
-    bool changed = false;
-    int waiting = g_capture;
-    if (waiting >= 0) {
-        uint32_t key = g_captured.exchange(0);
-        if (key) {
-            if (key != 0xFFFF) {
-                key_binds::Set(waiting, uint16_t(key));
-                changed = true;
-            }
-            g_capture = -1;
-            waiting = -1;
-            cooldown = 10;
-        }
-    }
-    if (!shown) return changed;
-    ImGui::SetNextWindowPos(ImVec2(440, 24), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Keyboard and mouse###keys", &shown, ImGuiWindowFlags_AlwaysAutoResize)) {
-        if (!key_binds::Ready()) {
-            ImGui::TextDisabled("The game makes its binds once it has started");
-        } else {
-            ImGui::TextDisabled("Click an action, then press its key or mouse button");
-            ImGui::TextDisabled("Esc keeps the key it had; * a key moved from the default");
-            ImGui::TextDisabled("The same keys as Options > Controls > Keyboard, kept in the profile");
-            ImGui::BeginDisabled(waiting >= 0 || cooldown > 0);
-            if (cooldown > 0) cooldown--;
-            if (ImGui::BeginTable("keys", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
-                ImGui::TableSetupColumn("action", ImGuiTableColumnFlags_WidthFixed, 330);
-                ImGui::TableSetupColumn("key", ImGuiTableColumnFlags_WidthFixed, 150);
-                for (int i = 0; i < key_binds::kCount; i++) {
-                    ImGui::TableNextRow();
-                    ImGui::TableNextColumn();
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextUnformatted(key_binds::kActions[i].label);
-                    ImGui::TableNextColumn();
-                    uint16_t key = key_binds::Key(i);
-                    std::string text = i == waiting ? "Press a key..." : key_binds::Name(key);
-                    if (key != key_binds::DefaultKey(i) && i != waiting) text += " *";
-                    ImGui::PushID(i);
-                    if (ImGui::Button(text.c_str(), ImVec2(-FLT_MIN, 0))) {
-                        g_captured = 0;
-                        g_capture = i;
-                    }
-                    ImGui::PopID();
-                }
-                ImGui::EndTable();
-            }
-            if (ImGui::Button("Default bindings")) {
-                key_binds::ResetAll();
-                changed = true;
-            }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::TextDisabled("Esc (the pause menu) stays as it is");
-        }
-    }
-    ImGui::End();
-    if (!shown) g_capture = -1;
-    return changed;
+bool Releases(uint32_t msg) {
+    return msg == WM_KEYUP || msg == WM_SYSKEYUP || msg == WM_LBUTTONUP || msg == WM_RBUTTONUP ||
+           msg == WM_MBUTTONUP || msg == WM_XBUTTONUP || msg == WM_KILLFOCUS;
 }
 
-// last index is "Custom" (a value only in settings.toml)
-template <typename T, int N>
-bool ValueCombo(const char* label, T& setting, const T (&values)[N], const char* const (&names)[N], bool custom) {
-    int index = custom ? N : 0;
-    for (int i = 0; i < N; i++)
-        if (setting == values[i]) index = i;
-    const char* shown[N + 1];
-    for (int i = 0; i < N; i++) shown[i] = names[i];
-    shown[N] = "Custom (settings file)";
-    if (!ImGui::Combo(label, &index, shown, custom ? N + 1 : N) || index >= N) return false;
-    setting = values[index];
+// Display settings wait for Apply, closing drops them
+struct Display {
+    std::string monitor;
+    app::DisplayMode mode;
+    uint32_t width, height;
+    app::Renderer renderer;
+    bool operator==(const Display&) const = default;
+};
+Display g_held;
+bool g_holding = false;
+
+Display CurrentDisplay() {
+    const app::Settings& s = app::Get();
+    return {s.monitor, s.display_mode, s.width, s.height, s.renderer};
+}
+
+void ApplyDisplay() {
+    app::Settings& s = app::Get();
+    Display before = CurrentDisplay();
+    s.renderer = g_held.renderer;
+    bool moved = !(CurrentDisplay() == g_held);
+    s.monitor = g_held.monitor;
+    s.display_mode = g_held.mode;
+    s.width = g_held.width;
+    s.height = g_held.height;
+    g_holding = false;
+    if (moved) app::ApplyDisplay();
+    if (!(before == g_held)) app::Save();
+}
+
+// saved before the settings file is read
+const struct {
+    bool motion_blur = options::motion_blur;
+    uint32_t fov = options::fov;
+    bool fps_counter = options::fps_counter;
+    bool skip_intro = options::skip_intro;
+    uint32_t mouse_sensitivity = options::mouse_sensitivity;
+    uint32_t aspect_ratio = options::aspect_ratio;
+    uint32_t button_icons = options::button_icons;
+    uint32_t subtitle_size = options::subtitle_size;
+    bool subtitle_center = options::subtitle_center;
+    bool fast_walking = options::fast_walking;
+} g_defaults;
+
+void RestoreSettings() {
+    app::Settings& s = app::Get();
+    app::Settings fresh;
+    // no row here
+    fresh.join_ip = s.join_ip;
+    fresh.microphone = s.microphone;
+    fresh.push_to_talk = s.push_to_talk;
+    fresh.frame_log = s.frame_log;
+    std::copy(std::begin(s.players), std::end(s.players), fresh.players);
+    s = fresh;
+    options::motion_blur = g_defaults.motion_blur;
+    options::fov = g_defaults.fov;
+    options::fps_counter = g_defaults.fps_counter;
+    options::skip_intro = g_defaults.skip_intro;
+    options::aspect_ratio = g_defaults.aspect_ratio;
+    options::subtitle_size = g_defaults.subtitle_size;
+    options::subtitle_center = g_defaults.subtitle_center;
+    options::fast_walking = g_defaults.fast_walking;
+    g_holding = false;
+    audio::SetOutputMode(s.audio_output);
+    aspect::Apply();
+    app::ApplyDisplay();
+    app::Save();
+}
+
+void RestoreControls() {
+    options::mouse_sensitivity = g_defaults.mouse_sensitivity;
+    options::button_icons = g_defaults.button_icons;
+    if (key_binds::Ready()) key_binds::ResetAll();
+    app::Save();
+}
+
+// Rows, true when changed
+
+int Wrap(int index, int step, int count) { return (index + step + count) % count; }
+
+bool Toggle(const char* label, bool& value, const char* hint, bool enabled = true) {
+    if (!panel::OptionRow(label, value ? "ON" : "OFF", hint, enabled)) return false;
+    value = !value;
     return true;
 }
 
-bool RuntimeSettings() {
+// a value only the settings file has shows as other
+template <int N>
+bool Choice(const char* label, uint32_t& value, const uint32_t (&values)[N], const char* const (&names)[N],
+            const char* hint, const char* other = "CUSTOM", bool enabled = true) {
+    int index = int(std::find(values, values + N, value) - values);
+    int step = panel::OptionRow(label, index < N ? names[index] : other, hint, enabled);
+    if (!step) return false;
+    value = values[index < N ? Wrap(index, step, N) : 0];
+    return true;
+}
+
+template <int N>
+bool Pick(const char* label, uint32_t& value, const char* const (&names)[N], const char* hint) {
+    uint32_t index = std::min(value, uint32_t(N - 1));
+    int step = panel::OptionRow(label, names[index], hint);
+    if (step) value = uint32_t(Wrap(int(index), step, N));
+    return step != 0;
+}
+
+// to the next multiple of inc, stopping at the ends
+bool Range(const char* label, uint32_t& value, uint32_t lo, uint32_t hi, uint32_t inc, const std::string& text,
+           const char* hint) {
+    int step = panel::OptionRow(label, text.c_str(), hint);
+    if (!step) return false;
+    uint32_t next = step > 0 ? (value / inc + 1) * inc : ((value + inc - 1) / inc - (value > 0)) * inc;
+    next = std::clamp(next, lo, hi);
+    return std::exchange(value, next) != next;
+}
+
+std::string ModeText(app::Mode m) { return std::to_string(m.width) + "x" + std::to_string(m.height); }
+
+void DisplayRows() {
+    Display now = CurrentDisplay();
+    if (!g_holding) g_held = now;
+    std::vector<app::Monitor> monitors = app::Monitors();
+    app::Monitor monitor{};
+    int index = 0;
+    for (int i = 0; i < int(monitors.size()); i++)
+        if (g_held.monitor.empty() ? monitors[i].primary : monitors[i].device == g_held.monitor) index = i;
+    if (!monitors.empty()) monitor = monitors[index];
+    std::string name = std::to_string(monitor.number) + ": " + ModeText(monitor.desktop);
+    if (monitor.primary) name += " (PRIMARY)";
+    if (int step = panel::OptionRow("MONITOR", name.c_str(), "The monitor the game shows on, by its Windows number",
+                                    monitors.size() > 1)) {
+        const app::Monitor& next = monitors[Wrap(index, step, int(monitors.size()))];
+        g_held.monitor = next.primary ? "" : next.device;
+        g_held.width = g_held.height = 0;
+    }
+    static const char* const kModes[] = {"FULLSCREEN", "BORDERLESS", "WINDOWED"};
+    uint32_t mode = uint32_t(g_held.mode);
+    if (Pick("DISPLAY MODE", mode, kModes, "")) g_held.mode = app::DisplayMode(mode);
+
+    app::Mode shown = g_held.width && g_held.height ? app::Mode{g_held.width, g_held.height} : monitor.desktop;
+    // the modes are the monitor's in use
+    bool listed = g_held.monitor == now.monitor;
+    if (int step = panel::OptionRow("RESOLUTION", ModeText(shown).c_str(),
+                                    listed ? "" : "Apply the monitor first to pick another resolution", listed)) {
+        std::vector<app::Mode> modes = app::Resolutions();
+        int at = 0;
+        for (int i = 0; i < int(modes.size()); i++)
+            if (modes[i].width == shown.width && modes[i].height == shown.height) at = i;
+        if (!modes.empty()) {
+            app::Mode m = modes[Wrap(at, step, int(modes.size()))];
+            // 0 follows the desktop
+            bool desktop = m.width == monitor.desktop.width && m.height == monitor.desktop.height;
+            g_held.width = desktop ? 0 : m.width;
+            g_held.height = desktop ? 0 : m.height;
+        }
+    }
+    g_holding = !(g_held == now);
+}
+
+std::string RenderText(uint32_t percent) {
+    app::Mode out = app::CachedOutput();
+    float aspect = app::FrameAspect();
+    float w = float(out.width), h = float(out.height);
+    // a shape within a pixel of the screen's fills it
+    if (aspect > 0 && std::abs(w - h * aspect) >= 2) {
+        w = std::min(w, float(out.height) * aspect);
+        h = std::min(h, float(out.width) / aspect);
+    }
+    auto scaled = [&](float size) { return uint32_t(size * float(percent) / 100 + 0.5f); };
+    return std::to_string(percent) + "% (" + ModeText({scaled(w), scaled(h)}) + ")";
+}
+
+bool RendererRow() {
+    static const char* const kNames[] = {"DIRECTX 11", "DIRECTX 12", "VULKAN"};
+    int count = 0;
+    for (uint32_t r = 0; r < 3; r++) count += gpu::Supported(app::Renderer(r));
+    int step = panel::OptionRow("RENDERER", kNames[uint32_t(g_held.renderer) % 3], "", count > 1);
+    if (!step) return false;
+    int r = int(g_held.renderer);
+    do r = Wrap(r, step, 3);
+    while (!gpu::Supported(app::Renderer(r)));
+    g_held.renderer = app::Renderer(r);
+    g_holding = !(g_held == CurrentDisplay());
+    return true;
+}
+
+bool LanguageRow() {
+    uint32_t& language = app::Get().language;
+    std::vector<app::GameLanguage> list = app::LanguageFiles();
+    int at = 0;
+    for (int i = 0; i < int(list.size()); i++)
+        if (list[i].id == language) at = i + 1;
+    std::string name = at ? list[at - 1].name : "System";
+    std::transform(name.begin(), name.end(), name.begin(), [](char c) { return char(std::toupper(c)); });
+    if (app::ResolveLanguage(language) != app::BootLanguage()) name += " (RESTART)";
+    int step = panel::OptionRow("LANGUAGE", name.c_str(), "Texts and subtitles, from the next start",
+                                list.size() > 1);
+    if (!step) return false;
+    at = Wrap(at, step, int(list.size()) + 1);
+    language = at ? list[at - 1].id : 0;
+    return true;
+}
+
+void SettingsPage() {
     app::Settings& s = app::Get();  // caller holds UiLock
     bool changed = false;
 
-    ImGui::SeparatorText("Display");
+    panel::Section("DISPLAY");
+    DisplayRows();
+    changed |= Range("RENDER RESOLUTION", s.render_percent, 50, 400, 5, RenderText(s.render_percent),
+                     "Above 100% smooths the edges and costs video memory");
+    static const char* const kAspects[] = {"AUTO", "16:9", "16:10", "21:9"};
+    if (Pick("ASPECT RATIO", options::aspect_ratio, kAspects, "Auto takes the resolution's. The HUD stays 16:9")) {
+        aspect::Apply();
+        changed = true;
+    }
+    changed |= Toggle("VERTICAL SYNC", s.vsync, "");
+    if (gpu::HdrOn()) {
+        changed |= Toggle("HDR OUTPUT", s.hdr_output, "Brighter highlights, up to the monitor's peak");
+    } else {
+        panel::OptionRow("HDR OUTPUT", "NOT SUPPORTED", "Needs an HDR monitor with HDR turned on in Windows", false);
+    }
+    static const uint32_t kCaps[] = {30, 60, 120, 144, app::kFpsCapRefresh, app::kFpsCapVrr, 0};
+    static const char* const kCapNames[] = {"30", "60", "120", "144", "REFRESH RATE", "UNDER REFRESH RATE (VRR)",
+                                            "UNLIMITED"};
+    changed |= Choice("MAX FRAME RATE", s.fps_cap, kCaps, kCapNames,
+                      s.fps_cap == app::kFpsCapVrr ? "For G-Sync and FreeSync monitors" : "",
+                      std::to_string(s.fps_cap).c_str());
+    changed |= Toggle("FPS COUNTER", options::fps_counter, "");
+
+    panel::Section("GRAPHICS");
+    RendererRow();
+    static const uint32_t kMsaa[] = {0, 2, 4, 8};
+    static const char* const kMsaaNames[] = {"OFF", "2x", "4x", "8x"};
+    changed |= Choice("MSAA", s.msaa, kMsaa, kMsaaNames, "");
+    static const uint32_t kAniso[] = {0, 2, 4, 8, 16};
+    static const char* const kAnisoNames[] = {"OFF", "2x", "4x", "8x", "16x"};
+    changed |= Choice("ANISOTROPIC FILTERING", s.aniso, kAniso, kAnisoNames, "");
+    changed |= Toggle("MOTION BLUR", options::motion_blur, "");
     {
-        std::vector<app::Monitor> monitors = app::Monitors();
-        int current = app::MonitorIndex(monitors);
-        if (ImGui::BeginCombo("Monitor", current >= 0 ? app::MonitorName(monitors[current]).c_str() : "")) {
-            for (int i = 0; i < int(monitors.size()); i++) {
-                if (ImGui::Selectable(app::MonitorName(monitors[i]).c_str(), i == current) && i != current) {
-                    s.monitor = monitors[i].device;
-                    app::ApplyDisplay();
-                    changed = true;
-                }
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SetItemTooltip("The monitor the game shows on, by its Windows number and desktop resolution");
-        static const char* const kModes[] = {"Fullscreen", "Borderless", "Windowed"};
-        int mode = int(s.display_mode);
-        if (ImGui::Combo("Display mode", &mode, kModes, 3)) {
-            s.display_mode = app::DisplayMode(mode);
-            app::ApplyDisplay();
+        constexpr uint32_t kGameFov = 70;
+        uint32_t fov = options::fov ? options::fov : kGameFov;
+        std::string text = std::to_string(fov) + (fov == kGameFov ? " (DEFAULT)" : "");
+        if (Range("FIELD OF VIEW", fov, 50, 110, 1, text, "In degrees across a 4:3 screen: 70 is 86 across 16:9")) {
+            options::fov = fov == kGameFov ? 0 : fov;
             changed = true;
         }
-        std::vector<app::Mode> sizes = app::Resolutions();
-        auto name = [](const app::Mode& m) { return std::to_string(m.width) + " x " + std::to_string(m.height); };
-        std::string shown = s.width && s.height ? name({s.width, s.height}) : "Desktop";
-        bool listed = !(s.width && s.height);
-        for (const app::Mode& m : sizes) listed |= m.width == s.width && m.height == s.height;
-        if (!listed) shown += " (custom)";
-        if (ImGui::BeginCombo("Resolution", shown.c_str())) {
-            for (int i = -1; i < int(sizes.size()); i++) {
-                app::Mode m = i < 0 ? app::Mode{0, 0} : sizes[i];
-                bool current = m.width == s.width && m.height == s.height;
-                if (ImGui::Selectable(i < 0 ? "Desktop" : name(m).c_str(), current) && !current) {
-                    s.width = m.width;
-                    s.height = m.height;
-                    app::ApplyDisplay();
-                    changed = true;
-                }
-                if (current) ImGui::SetItemDefaultFocus();
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SetItemTooltip("Desktop is the monitor's own; the others are the sizes it has display modes for");
-        changed |= ImGui::Checkbox("VSync", &s.vsync);
-        const bool hdr = gpu::HdrOn();
-        ImGui::BeginDisabled(!hdr);
-        changed |= ImGui::Checkbox("HDR", &s.hdr_output);
-        ImGui::EndDisabled();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ForTooltip))
-            ImGui::SetTooltip("%s", hdr ? "Brighter highlights, up to the monitor's peak"
-                                        : "Needs an HDR monitor with HDR turned on in Windows' display settings");
-        static const uint32_t kCaps[] = {30, 60, 120, 144, app::kFpsCapRefresh, app::kFpsCapVrr, 0};
-        static const char* const kCapNames[] = {"30", "60", "120", "144", "Monitor refresh rate",
-                                                "Under monitor refresh rate (G-Sync, FreeSync)", "Unlimited"};
-        changed |= ValueCombo("Frame rate limit", s.fps_cap, kCaps, kCapNames, true);
+    }
+    changed |= Toggle("BACKGROUND SHADERS", s.async_shaders,
+                      "Skips what a shader still being built draws, instead of waiting");
+
+    panel::Section("GENERAL");
+    changed |= LanguageRow();
+    static const uint32_t kOutputs[] = {audio::kOutputAuto, audio::kOutputStereo, audio::kOutputSurround,
+                                        audio::kOutputMono};
+    static const char* const kOutputNames[] = {"AUTOMATIC", "STEREO", "SURROUND", "MONO"};
+    if (Choice("AUDIO OUTPUT", s.audio_output, kOutputs, kOutputNames, "")) {
+        audio::SetOutputMode(s.audio_output);
+        changed = true;
+    }
+    changed |= Toggle("PAUSE ON FOCUS LOSS", s.pause_on_focus_loss, "");
+    changed |= Toggle("ACHIEVEMENT POP-UP", s.achievement_popup, "");
+    changed |= Toggle("SKIP INTRO", options::skip_intro, "Starts straight at the main menu");
+    changed |= Toggle("FAST WALKING", options::fast_walking,
+                      "Straight as fast as diagonally, 41% faster. Campaign only");
+
+    panel::Section("SUBTITLES");
+    changed |= Range("SUBTITLE SIZE", options::subtitle_size, 50, 200, 5,
+                     std::to_string(options::subtitle_size) + "%", "");
+    changed |= Toggle("CENTERED SUBTITLES", options::subtitle_center, "Off keeps the dialogue on the left");
+
+    panel::Section("ACCESSIBILITY");
+    static const char* const kColorBlind[] = {"OFF", "PROTANOPIA (RED)", "DEUTERANOPIA (GREEN)", "TRITANOPIA (BLUE)"};
+    changed |= Pick("COLOR BLIND MODE", s.colour_blind, kColorBlind,
+                    "Moves the colors that are hard to tell apart to others");
+
+    panel::Section("SYSTEM LINK");
+    static char host[128] = {};
+    if (!panel::EditingText()) host[s.join_ip.copy(host, sizeof(host) - 1)] = 0;
+    if (panel::TextRow("HOST ADDRESS", host, sizeof(host), "IP or name, empty on the LAN",
+                       "To join over the internet or a VPN. Hosts open UDP 1000, 1001 and 28000")) {
+        s.join_ip = host;
+        changed = true;
     }
 
-    ImGui::SeparatorText("Graphics");
-    {
-        static const char* const kRenderers[] = {"Direct3D 11", "Direct3D 12", "Vulkan"};
-        if (ImGui::BeginCombo("Renderer", kRenderers[uint32_t(s.renderer) % 3])) {
-            for (uint32_t r = 0; r < 3; r++) {
-                if (!gpu::Supported(app::Renderer(r))) continue;
-                if (ImGui::Selectable(kRenderers[r], uint32_t(s.renderer) == r) && uint32_t(s.renderer) != r) {
-                    s.renderer = app::Renderer(r);
-                    changed = true;
-                }
-            }
-            ImGui::EndCombo();
-        }
-        int percent = int(s.render_percent);
-        if (ImGui::SliderInt("Render resolution", &percent, 50, 400, "%d%%")) s.render_percent = uint32_t(percent);
-        changed |= ImGui::IsItemDeactivatedAfterEdit();
-        static const uint32_t kMsaa[] = {0, 2, 4, 8};
-        static const char* const kMsaaNames[] = {"Off", "2x", "4x", "8x"};
-        changed |= ValueCombo("MSAA", s.msaa, kMsaa, kMsaaNames, false);
-        static const uint32_t kAniso[] = {0, 2, 4, 8, 16};
-        static const char* const kAnisoNames[] = {"Off", "2x", "4x", "8x", "16x"};
-        changed |= ValueCombo("Anisotropic filtering", s.aniso, kAniso, kAnisoNames, false);
-        changed |= ImGui::Checkbox("Build shaders in the background", &s.async_shaders);
-        ImGui::SetItemTooltip("A draw whose shaders are still being built is skipped instead of waited for");
-    }
+    panel::Section("TEXTURES");
+    changed |= Toggle("TEXTURE REPLACEMENT", s.custom_textures, "From the folder textures\\replacement");
+    changed |= Toggle("TEXTURE DUMPING", s.dump_textures, "To the folder textures\\dumps");
+    static const uint32_t kFormats[] = {0, 1};
+    static const char* const kFormatNames[] = {"PNG", "DDS"};
+    changed |= Choice("DUMP FORMAT", s.texture_dump_format, kFormats, kFormatNames, "", "", s.dump_textures);
 
-    ImGui::SeparatorText("Audio");
-    {
-        static const uint32_t kOutputs[] = {audio::kOutputAuto, audio::kOutputStereo, audio::kOutputSurround,
-                                            audio::kOutputMono};
-        static const char* const kOutputNames[] = {"Automatic", "Stereo", "Surround", "Mono"};
-        if (ValueCombo("Output", s.audio_output, kOutputs, kOutputNames, false)) {
-            audio::SetOutputMode(s.audio_output);
-            changed = true;
-        }
-        changed |= ImGui::Checkbox("Pause when the window is in the background", &s.pause_on_focus_loss);
-    }
+    if (changed) app::Save();
+}
 
-    ImGui::SeparatorText("Textures");
-    {
-        changed |= ImGui::Checkbox("Custom textures (textures\\replacement)", &s.custom_textures);
-        changed |= ImGui::Checkbox("Dump textures (textures\\dumps)", &s.dump_textures);
-        static const uint32_t kFormats[] = {0, 1};
-        static const char* const kFormatNames[] = {"PNG", "DDS"};
-        changed |= ValueCombo("Dump format", s.texture_dump_format, kFormats, kFormatNames, false);
+void TakeCapturedKey() {
+    uint32_t key = g_captured.exchange(0);
+    if (panel::Pressed(input::kB)) key = 0xFFFF;
+    if (g_capture < 0 || !key) return;
+    if (key != 0xFFFF) {
+        key_binds::Set(g_capture, uint16_t(key));
+        app::Save();
     }
-    return changed;
+    g_capture = -1;
+}
+
+void ControlsPage() {
+    panel::Section("MOUSE AND CONTROLLER");
+    uint32_t& sensitivity = options::mouse_sensitivity;
+    char text[16];
+    std::snprintf(text, sizeof(text), "%.2f", sensitivity / 100.0);
+    uint32_t inc = sensitivity < 200 ? 5 : sensitivity < 500 ? 10 : 25;
+    bool changed = Range("MOUSE SENSITIVITY", sensitivity, 10, 1000, inc, text,
+                         "1.00 turns 0.022 degrees a count, as most PC shooters");
+    static const char* const kIcons[] = {"AUTO", "XBOX", "PLAYSTATION"};
+    changed |= Pick("BUTTON ICONS", options::button_icons, kIcons, "Auto follows the controller in use");
+    if (changed) app::Save();
+
+    panel::Section("KEYBOARD AND MOUSE");
+    if (!key_binds::Ready()) {
+        panel::Note("The keys show here once the game has started");
+        return;
+    }
+    TakeCapturedKey();
+    int waiting = g_capture;
+    for (int i = 0; i < key_binds::kCount; i++) {
+        std::string label = key_binds::kActions[i].label;
+        std::transform(label.begin(), label.end(), label.begin(), [](char c) { return char(std::toupper(c)); });
+        uint16_t key = key_binds::Key(i);
+        std::string value = i == waiting ? "PRESS A KEY..." : key_binds::Name(key);
+        if (key != key_binds::DefaultKey(i) && i != waiting) value += " *";
+        const char* hint = i == waiting ? "A key or mouse button. Esc keeps the one it had"
+                                        : "Click or Enter to change it. * is not the default";
+        if (panel::KeyRow(label.c_str(), value.c_str(), hint, i == waiting)) {
+            g_captured = 0;
+            g_capture = i;
+        }
+    }
+}
+
+constexpr panel::Page kPages[] = {
+    {"RECOMP SETTINGS", SettingsPage, RestoreSettings},
+    {"CONTROLS", ControlsPage, RestoreControls},
+};
+
+void Show(bool open) {
+    std::lock_guard lock(app::UiLock());
+    if (open) panel::Open();
+    else panel::Close();
+    g_capture = -1;
+    g_holding = false;
+    g_open = open;
+    input::FreeMouse(open);
 }
 
 }  // namespace
 
 bool Message(void*, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
-    if (g_capture >= 0 && wp != VK_F10) {
+    static bool escape = false;
+    const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    const bool up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    const bool repeat = down && (lp & (1 << 30));
+    panel::NoteMessage(msg, lp);
+    if (Releases(msg)) g_capture_held = false;
+    if (g_capture >= 0 && !repeat && !(down && wp == VK_F10)) {
         if (uint32_t key = KeyOf(msg, wp, lp)) {
             g_captured = key;
+            g_capture_held = msg != WM_MOUSEWHEEL;
             *result = 0;
             return true;
         }
     }
-    // Take F10 so Windows skips its window menu
-    if (wp != VK_F10) return false;
-    switch (msg) {
-        case WM_KEYDOWN:
-        case WM_SYSKEYDOWN:
-            if (!(lp & (1 << 30))) g_open = !g_open;  // skip repeats
-            if (!g_open) g_capture = -1;
-            input::FreeMouse(g_open);
-            *result = 0;
-            return true;
-        case WM_KEYUP:
-        case WM_SYSKEYUP:
-            *result = 0;
-            return true;
+    // closes on release: the game drops keys pressed while it is open
+    if (wp == VK_ESCAPE && (down || up)) {
+        if (down && !repeat) escape = g_open && g_capture < 0 && !panel::EditingText();
+        if (up && std::exchange(escape, false) && g_open) {
+            std::lock_guard lock(app::UiLock());
+            if (!panel::Back()) Show(false);
+        }
+        return false;
     }
-    return false;
+    // Take F10 so Windows skips its window menu
+    if (wp != VK_F10 || !(down || up)) return false;
+    if (down && !repeat) Show(!g_open);
+    *result = 0;
+    return true;
 }
 
 bool Open() { return g_open; }
 
-void Pad(int, input::Pad& pad) {
+void Pad(int port, input::Pad& pad) {
+    // buttons that closed the menu stay from the game until released
+    static std::atomic<bool> kept[app::kPorts];
     key_glyphs::NotePad(pad);
-    if (!g_open) return;
-    const bool connected = pad.connected;
-    pad = input::Pad{};
-    pad.connected = connected;
+    if (port < 0 || port >= app::kPorts) return;
+    if (g_open) kept[port] = true;
+    else if (!pad.buttons) kept[port] = false;
+    if (kept[port]) pad = input::Pad{.connected = pad.connected};
 }
 
 void Ui(double fps) {
     fps_counter::SetFps(fps);
     if (key_binds::TakeSettingsSave()) app::Save();
     if (!g_open) return;
-    ImGui::SetNextWindowPos(ImVec2(24, 24), ImGuiCond_FirstUseEver);
-    bool open = true;
-    static const std::string title = [] {
-        char utf8[256] = {};
-        WideCharToMultiByte(CP_UTF8, 0, app::kGame.title, -1, utf8, sizeof(utf8) - 1, nullptr, nullptr);
-        return std::string(utf8) + "###menu";
-    }();
-    if (ImGui::Begin(title.c_str(), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("%.1f FPS", fps);
-        ImGui::TextDisabled("F10 closes this menu");
-
-        bool changed = RuntimeSettings();
-        ImGui::SeparatorText("Port options");
-        changed |= ImGui::Checkbox("Motion blur", &options::motion_blur);
-        {
-            static const char* const kAspects[] = {"Auto", "16:9", "16:10", "21:9"};
-            int aspect_ratio = int(std::min<uint32_t>(options::aspect_ratio, 3));
-            if (ImGui::Combo("Aspect ratio", &aspect_ratio, kAspects, 4)) {
-                options::aspect_ratio = uint32_t(aspect_ratio);
-                aspect::Apply();
-                changed = true;
-            }
-            ImGui::SetItemTooltip("The screen's shape the game draws: Auto takes the resolution's, or one of these with bars "
-                                  "around it. Wider sees more to the sides; the menus and the HUD stay 16:9");
-        }
-        {
-            bool custom = options::fov != 0;
-            if (ImGui::Checkbox("Custom field of view", &custom)) {
-                options::fov = custom ? 70 : 0;
-                changed = true;
-            }
-            ImGui::SetItemTooltip("Off keeps the game's own 70 degrees");
-            if (custom) {
-                int fov = int(options::fov);
-                if (ImGui::SliderInt("Field of view", &fov, 50, 110, "%d degrees")) options::fov = uint32_t(fov);
-                changed |= ImGui::IsItemDeactivatedAfterEdit();
-                ImGui::SetItemTooltip("Measured across a 4:3 screen, as the game does: 70 is 86 across 16:9");
-            }
-        }
-        changed |= ImGui::Checkbox("FPS counter", &options::fps_counter);
-        ImGui::SetItemTooltip("The frame rate in the top left corner, drawn by the game's engine");
-        {
-            float sens = options::mouse_sensitivity / 100.0f;
-            if (ImGui::SliderFloat("Mouse sensitivity", &sens, 0.1f, 10.0f, "%.2f", ImGuiSliderFlags_Logarithmic))
-                options::mouse_sensitivity = uint32_t(std::lround(sens * 100.0f));
-            changed |= ImGui::IsItemDeactivatedAfterEdit();
-            ImGui::SetItemTooltip("Raw mouse input, no acceleration: 0.022 degrees a count at 1.00 (as most PC "
-                                  "shooters). The game's own look inversion applies");
-        }
-        {
-            static const char* const kIcons[] = {"Auto", "Xbox", "PlayStation"};
-            int icons = int(std::min<uint32_t>(options::button_icons, 2));
-            if (ImGui::Combo("Button icons", &icons, kIcons, 3)) {
-                options::button_icons = uint32_t(icons);
-                changed = true;
-            }
-            ImGui::SetItemTooltip("The controller buttons shown by the game: Auto follows the controller in use");
-        }
-        {
-            int size = int(options::subtitle_size);
-            if (ImGui::SliderInt("Subtitle size", &size, 50, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp))
-                options::subtitle_size = uint32_t(size);
-            changed |= ImGui::IsItemDeactivatedAfterEdit();
-        }
-        changed |= ImGui::Checkbox("Centered subtitles", &options::subtitle_center);
-        ImGui::SetItemTooltip("Off keeps the dialogue on the left, as the game has it; cutscenes are always centered");
-        {
-            uint32_t& language = app::Get().language;
-            const char* shown = "System language";
-            for (const app::GameLanguage& l : app::LanguageFiles())
-                if (l.id == language) shown = l.name;
-            if (ImGui::BeginCombo("Language", shown)) {
-                if (ImGui::Selectable("System language", language == 0)) {
-                    language = 0;
-                    changed = true;
-                }
-                for (const app::GameLanguage& l : app::LanguageFiles()) {
-                    if (ImGui::Selectable(l.name, l.id == language)) {
-                        language = l.id;
-                        changed = true;
-                    }
-                }
-                ImGui::EndCombo();
-            }
-            ImGui::SetItemTooltip("The game's text and subtitles, from the next start. English when the game doesn't "
-                                  "have the system language");
-        }
-        changed |= ImGui::Checkbox("Fast walking", &options::fast_walking);
-        ImGui::SetItemTooltip("Walking straight is as fast as walking diagonally, 41%% faster than the game's. "
-                              "Campaign only");
-        changed |= ImGui::Checkbox("Skip intro", &options::skip_intro);
-        ImGui::SetItemTooltip("Next boot goes straight to the main menu: no legal screen, warnings or logo videos");
-        changed |= ImGui::Checkbox("Achievement pop-up", &app::Get().achievement_popup);
-        ImGui::SetItemTooltip("An unlocked achievement shows its picture and name at the bottom of the screen");
-
-        ImGui::SeparatorText("System link");
-        {
-            std::string& join = app::Get().join_ip;
-            char text[128] = {};
-            join.copy(text, sizeof(text) - 1);
-            if (ImGui::InputTextWithHint("Host address", "IP or name, empty on the LAN", text, sizeof(text)))
-                join = text;
-            changed |= ImGui::IsItemDeactivatedAfterEdit();
-            ImGui::SetItemTooltip("To join a host on another network (internet or a VPN): its IP address, then "
-                                  "Multiplayer > System Link > Join Game. The host leaves this empty and lets UDP "
-                                  "ports 1000, 1001 and 28000 in (a forward on its router, for the internet)");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Clear") && !join.empty()) {
-                join.clear();
-                changed = true;
-            }
-        }
-
-        static bool keys = false;
-        if (ImGui::Button(keys ? "Keyboard and mouse (open)" : "Keyboard and mouse...")) keys = !keys;
-        ImGui::SetItemTooltip("Picks the PC keys and mouse buttons of the game's actions");
-        changed |= KeyWindow(keys);
-
-        if (changed) app::Save();  // caller holds UiLock
-
-        ImGui::Separator();
-        if (ImGui::Button("Close")) open = false;
-    }
-    ImGui::End();
-    if (!open) {
-        g_capture = -1;
-        g_open = false;
-        input::FreeMouse(false);
-    }
+    // a few frames more, for what ImGui still has queued
+    static int settle = 0;
+    if (g_capture >= 0 || g_capture_held) settle = 3;
+    else if (settle) settle--;
+    if (!panel::Draw({kPages, g_holding ? ApplyDisplay : nullptr, settle > 0})) Show(false);
 }
 
 }  // namespace menu

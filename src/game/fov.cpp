@@ -105,7 +105,7 @@ PPC_FUNC(sub_821570E8) {
     static uint32_t last_viewport = 0, last_fov = 0, last_option = 0;
     static float last_game = 0, last_widening = 1;
     float widening = aspect::ViewWidening();
-    if (!options::fov && widening == 1 && last_widening == 1) return;
+    if (!options::fov && !last_option && widening == 1 && last_widening == 1) return;
     // Unchanged: rescale the game value, not ours
     uint32_t now = kernel::R32(viewport + 260);
     bool same = viewport == last_viewport && now == last_fov;

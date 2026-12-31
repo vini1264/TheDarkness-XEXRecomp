@@ -228,8 +228,9 @@ Arrow ArrowOf(uint32_t scan) {
 }
 
 bool TakesKeys(uint32_t window) {
+    constexpr uint32_t kPicking = 0x1160;  // "Press any key"
     uint32_t vtable = kernel::R32(window);
-    return vtable == SYM_Window_ButtonConfig || vtable == SYM_Window_TextInput;
+    return vtable == SYM_Window_TextInput || (vtable == SYM_Window_ButtonConfig && kernel::R32(window + kPicking));
 }
 
 constexpr double kMenuGap = 0.5;  // seconds, more than between two screens
@@ -405,6 +406,27 @@ PPC_FUNC(sub_82795078) {
     ctx.r[3] = context + 0x14;
     __imp__sub_820C88B0(ctx, base);
     ctx = saved;
+}
+
+// Space is Enter in the menus, changed before the game notes which player pressed OK
+PPC_EXTERN_FUNC(__imp__sub_820F9218);
+PPC_FUNC(sub_820F9218) {
+    constexpr uint32_t kKey = 0x1FF, kReleased = 0x8000, kCharacter = 0x18, kSpace = 0x39, kEnter = 0x1C;
+    static bool sent = false;  // released as Enter too
+    uint32_t event = uint32_t(ctx.r[4]);
+    uint32_t key = kernel::R32(event + 4), character = kernel::R32(event + kCharacter);
+    uint32_t window = g_front_end ? kernel::R32(g_front_end + kMenuWindow) : 0;
+    bool down = !(key & kReleased);
+    if ((key & kKey) != kSpace || !(down ? window && !TakesKeys(window) : sent)) {
+        __imp__sub_820F9218(ctx, base);
+        return;
+    }
+    sent = down;
+    kernel::W32(event + 4, (key & ~kKey) | kEnter);
+    kernel::W32(event + kCharacter, (down ? 0xD0000 : 0) | (character & 0xFFFF));  // the player in the low half
+    __imp__sub_820F9218(ctx, base);
+    kernel::W32(event + 4, key);
+    kernel::W32(event + kCharacter, character);
 }
 
 PPC_EXTERN_FUNC(__imp__sub_82367F98);
