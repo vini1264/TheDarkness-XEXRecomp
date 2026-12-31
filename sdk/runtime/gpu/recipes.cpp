@@ -2,7 +2,6 @@
 
 #define NOMINMAX
 #include <windows.h>
-#include <dxgiformat.h>
 
 #include <atomic>
 #include <thread>
@@ -20,44 +19,8 @@
 namespace gpu {
 namespace {
 
-constexpr uint32_t kRecipeMagic = 0x33525058;
-constexpr uint32_t kOldRecipeMagic = 0x32525058;
-constexpr uint32_t kFirstRecipeMagic = 0x31525058;
+constexpr uint32_t kRecipeMagic = 0x34525058;
 constexpr uint32_t kMicrocodeMagic = 0x31434D58;
-
-struct OldD3D12Key {
-    uint64_t vs, ps;
-    uint32_t rt_formats[4];
-    uint32_t ds_format;
-    uint32_t samples;
-    uint32_t blend[4];
-    uint32_t color_mask, color_control, depth_control, stencil, su_mode;
-    float poly_offset[2];
-    uint32_t topology, strip_cut, unused;
-};
-static_assert(sizeof(OldD3D12Key) == 96);
-struct OldVulkanKey {
-    uint64_t vs, ps;
-    uint32_t blend[4];
-    uint32_t color_mask, alpha_to_coverage;
-    uint32_t colors[4];
-    uint32_t depth, samples, topology, wireframe;
-};
-static_assert(sizeof(OldVulkanKey) == 72);
-
-uint32_t FromVkFormat(uint32_t vk) {
-    switch (vk) {
-        case 0: return 0;
-        case 37: return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case 43: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-        case 64: return DXGI_FORMAT_R10G10B10A2_UNORM;
-        case 83: return DXGI_FORMAT_R16G16_FLOAT;
-        case 100: return DXGI_FORMAT_R32_FLOAT;
-        case 103: return DXGI_FORMAT_R32G32_FLOAT;
-        case 97: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        default: return DXGI_FORMAT_UNKNOWN;
-    }
-}
 
 void AdaptOptions(ShaderOptions& o, ShaderTarget target) {
     o.sampler_heap = target == ShaderTarget::Dxil;
@@ -70,9 +33,6 @@ struct MicrocodeRecord {
     uint32_t dwords = 0;
 };
 
-std::filesystem::path CacheFile(const wchar_t* name, const std::wstring& suffix) {
-    return app::ExeDir() / "cache" / (name + suffix + L".bin");
-}
 std::filesystem::path StoreFile(const wchar_t* name) { return CacheDir() / (name + std::wstring(L"_all.bin")); }
 
 std::vector<char> ReadAll(const std::filesystem::path& path) {
@@ -140,69 +100,6 @@ void Recipes::Write(const Recipe& r) {
     recipes_file_.flush();
 }
 
-// old per-renderer files converted; false drops a recipe
-void Recipes::ReadOld(const wchar_t* suffix, uint32_t state_bytes,
-                      const std::function<bool(const char* old, RecipeState& state)>& convert) {
-    std::filesystem::path microcode_path = CacheFile(L"microcode", suffix);
-    std::filesystem::path recipes_path = CacheFile(L"recipes", suffix);
-    std::vector<char> file = ReadAll(microcode_path);
-    size_t at = 4;
-    if (file.size() >= at && U32(file.data()) == kMicrocodeMagic) {
-        while (file.size() - at >= sizeof(MicrocodeRecord)) {
-            MicrocodeRecord r;
-            std::memcpy(&r, &file[at], sizeof(r));
-            size_t bytes = size_t(r.dwords) * 4;
-            if (file.size() - at - sizeof(r) < bytes || r.stage > 1) break;
-            Microcode& m = microcode_[r.hash];
-            m.stage = ShaderStage(r.stage);
-            m.code.resize(r.dwords);
-            std::memcpy(m.code.data(), &file[at + sizeof(r)], bytes);
-            at += sizeof(r) + bytes;
-        }
-    }
-    file = ReadAll(recipes_path);
-    const size_t opt = sizeof(ShaderOptions);
-    size_t taken = 0;
-    auto take = [&](uint64_t vs, uint64_t ps, const char* vs_opt, const char* ps_opt, const char* old) {
-        if (!microcode_.count(vs) || (ps && !microcode_.count(ps))) return;
-        Recipe r;
-        r.vs = vs;
-        r.ps = ps;
-        std::memcpy(&r.vs_opt, vs_opt, opt);
-        std::memcpy(&r.ps_opt, ps_opt, opt);
-        if (!convert(old, r.state)) return;
-        Add(std::move(r));
-        taken++;
-    };
-    if (file.size() >= 12 && U32(file.data()) == kOldRecipeMagic && U32(&file[4]) == state_bytes &&
-        U32(&file[8]) == opt) {
-        size_t size = 16 + 2 * opt + state_bytes;
-        for (at = 12; file.size() - at >= size; at += size) {
-            uint64_t vs, ps;
-            std::memcpy(&vs, &file[at], 8);
-            std::memcpy(&ps, &file[at + 8], 8);
-            const char* p = &file[at + 16];
-            take(vs, ps, p, p + opt, p + 2 * opt);
-        }
-    } else if (file.size() >= 8 && U32(file.data()) == kFirstRecipeMagic && state_bytes == sizeof(OldD3D12Key) &&
-               U32(&file[4]) == sizeof(OldD3D12Key) + 16 + 2 * opt) {
-        size_t size = sizeof(OldD3D12Key) + 16 + 2 * opt;
-        for (at = 8; file.size() - at >= size; at += size) {
-            uint64_t vs, ps;
-            std::memcpy(&vs, &file[at + sizeof(OldD3D12Key)], 8);
-            std::memcpy(&ps, &file[at + sizeof(OldD3D12Key) + 8], 8);
-            const char* p = &file[at + sizeof(OldD3D12Key) + 16];
-            take(vs, ps, p, p + opt, &file[at]);
-        }
-    }
-    std::error_code ec;
-    if (std::filesystem::exists(recipes_path, ec)) {
-        LOGR("recipes: %zu from %ls converted to the shared store", taken, recipes_path.filename().c_str());
-        std::filesystem::remove(recipes_path, ec);
-        std::filesystem::remove(microcode_path, ec);
-    }
-}
-
 // the executable's recipes, with the microcode of the title's files
 void Recipes::ReadEmbedded() {
     {
@@ -259,45 +156,6 @@ void Recipes::ReadFiles() {
             Add(std::move(r));
         }
     }
-    ReadOld(L"", sizeof(OldD3D12Key), [](const char* old, RecipeState& s) {
-        OldD3D12Key k;
-        std::memcpy(&k, old, sizeof(k));
-        std::copy(std::begin(k.blend), std::end(k.blend), s.blend);
-        s.color_mask = k.color_mask;
-        s.color_control = k.color_control;
-        s.depth_control = k.depth_control;
-        s.stencil = k.stencil;
-        s.su_mode = k.su_mode;
-        s.poly_offset[0] = k.poly_offset[0];
-        s.poly_offset[1] = k.poly_offset[1];
-        std::copy(std::begin(k.rt_formats), std::end(k.rt_formats), s.colors);
-        s.depth = k.ds_format != 0;
-        s.samples = k.samples;
-        s.topology = k.topology;
-        s.strip_cut = k.strip_cut != 0;
-        s.flags = kRecipePipeline;
-        return true;
-    });
-    ReadOld(L"_vulkan", sizeof(OldVulkanKey), [](const char* old, RecipeState& s) {
-        OldVulkanKey k;
-        std::memcpy(&k, old, sizeof(k));
-        std::copy(std::begin(k.blend), std::end(k.blend), s.blend);
-        s.color_mask = k.color_mask;
-        s.color_control = k.alpha_to_coverage ? 0x10 : 0;
-        for (uint32_t i = 0; i < 4; i++) {
-            s.colors[i] = FromVkFormat(k.colors[i]);
-            if (k.colors[i] && !s.colors[i]) return false;
-        }
-        s.depth = k.depth != 0;
-        s.samples = k.samples;
-        s.topology = k.topology == 0 ? 1 : k.topology == 1 ? 2 : 3;
-        s.flags = kRecipeVulkanOnly;
-        return true;
-    });
-    ReadOld(L"_d3d11", 0, [](const char*, RecipeState& s) {
-        s.flags = 0;
-        return true;
-    });
 }
 
 std::vector<Recipes::Recipe> Recipes::Load(ShaderTarget target) {
@@ -322,11 +180,14 @@ std::vector<Recipes::Recipe> Recipes::Load(ShaderTarget target) {
     return out;
 }
 
-std::vector<Recipes::Built> Recipes::Build(const std::vector<Recipe>& recipes, ShaderTarget target, const Runner& run,
-                                           std::vector<std::pair<size_t, size_t>>& uses, size_t& compiled) {
+Recipes::Set Recipes::Build(ShaderTarget target, const Runner& run) {
     const wchar_t* vs_profile = target == ShaderTarget::Dxbc ? L"vs_5_0" : L"vs_6_0";
     const wchar_t* ps_profile = target == ShaderTarget::Dxbc ? L"ps_5_0" : L"ps_6_0";
-    std::vector<Built> built;
+    Set set;
+    set.recipes = Load(target);
+    const std::vector<Recipe>& recipes = set.recipes;
+    std::vector<Built>& built = set.built;
+    std::vector<std::pair<size_t, size_t>>& uses = set.uses;
     std::unordered_map<uint64_t, size_t> at;
     std::unordered_map<uint64_t, Microcode> code;
     {
@@ -358,8 +219,8 @@ std::vector<Recipes::Built> Recipes::Build(const std::vector<Recipe>& recipes, S
         made++;
         if (!CompileHlsl(hlsl, profile, b.code, target)) b.code.clear();
     });
-    compiled = made;
-    return built;
+    set.compiled = made;
+    return set;
 }
 
 void Recipes::Record(const Shader* vs, const ShaderOptions& vs_opt, const Shader* ps, const ShaderOptions* ps_opt,
@@ -429,7 +290,13 @@ void QueueSource(const std::shared_ptr<Precompiler>& p, const Source& s) {
     });
 }
 
-std::filesystem::path PreparedFile() { return CacheDir() / "shaders_prepared.txt"; }
+const Renderer& RendererOf(ShaderTarget target) {
+    return *std::find_if(std::begin(kRenderers), std::end(kRenderers), [&](const Renderer& r) { return r.target == target; });
+}
+
+std::filesystem::path PreparedFile(ShaderTarget target) {
+    return CacheDir() / (std::string("shaders_prepared_") + RendererOf(target).name + ".txt");
+}
 uint64_t SourcesKey() {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -454,11 +321,7 @@ void AddShaderSource(ShaderStage stage, const uint32_t* code, size_t dwords, int
 }
 
 void PrecompileSources(ShaderTarget target) {
-    const Renderer* r = nullptr;
-    for (const Renderer& each : kRenderers) {
-        if (each.target == target) r = &each;
-    }
-    if (!r) return;
+    const Renderer* r = &RendererOf(target);
     std::lock_guard lock(g_sources_lock);
     for (const std::shared_ptr<Precompiler>& p : g_precompilers) {
         if (p->renderer == r) return;
@@ -469,20 +332,20 @@ void PrecompileSources(ShaderTarget target) {
     for (const Source& s : g_sources) QueueSource(p, s);
 }
 
-std::vector<SourceBuild> SourceBuilds(unsigned threads, bool missing) {
+std::vector<SourceBuild> SourceBuilds(ShaderTarget target, unsigned threads, bool missing) {
+    const Renderer& r = RendererOf(target);
     std::vector<const Source*> sources;
     {
         std::lock_guard lock(g_sources_lock);
         for (const Source& s : g_sources) sources.push_back(&s);
     }
-    size_t count = sources.size() * std::size(kRenderers);
+    size_t count = sources.size();
     std::vector<SourceBuild> builds(count);
     std::vector<uint8_t> wanted(count, 1);
     std::atomic<size_t> next = 0;
     auto work = [&] {
         for (size_t i; (i = next++) < count;) {
-            const Renderer& r = kRenderers[i / sources.size()];
-            const Source& s = *sources[i % sources.size()];
+            const Source& s = *sources[i];
             ShaderInfo info;
             SourceBuild& b = builds[i];
             b.renderer = r.name;
@@ -509,21 +372,16 @@ bool RunSourceBuild(const SourceBuild& b) {
     return CompileHlsl(b.hlsl, b.profile, code, b.target);
 }
 
-bool SourcesPrepared() {
-    std::ifstream f(PreparedFile());
+bool SourcesPrepared(ShaderTarget target) {
+    std::ifstream f(PreparedFile(target));
     uint64_t key = 0;
-    if (!(f >> std::hex >> key) || key != SourcesKey()) return false;
-    for (const Renderer& r : kRenderers) {
-        uint64_t bytes = 0;
-        if (!(f >> std::dec >> bytes) || ShaderCacheBytes(r.target) < bytes) return false;
-    }
-    return true;
+    uint64_t bytes = 0;
+    return f >> std::hex >> key >> std::dec >> bytes && key == SourcesKey() && ShaderCacheBytes(target) >= bytes;
 }
 
-void MarkSourcesPrepared() {
-    std::ofstream f(PreparedFile(), std::ios::trunc);
-    f << std::hex << SourcesKey() << "\n";
-    for (const Renderer& r : kRenderers) f << std::dec << ShaderCacheBytes(r.target) << "\n";
+void MarkSourcesPrepared(ShaderTarget target) {
+    std::ofstream f(PreparedFile(target), std::ios::trunc);
+    f << std::hex << SourcesKey() << "\n" << std::dec << ShaderCacheBytes(target) << "\n";
 }
 
 }  // namespace gpu

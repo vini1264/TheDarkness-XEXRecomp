@@ -1013,19 +1013,19 @@ void PrepareShaders(const GameFiles& game) {
         const kernel::Disc* disc = kernel::MountedDisc();
         return disc && disc->Load(path, out);
     });
-    if (gpu::SourcesPrepared()) return;
+    const gpu::ShaderTarget target = Get().renderer == Renderer::D3D12   ? gpu::ShaderTarget::Dxil
+                                     : Get().renderer == Renderer::D3D11 ? gpu::ShaderTarget::Dxbc
+                                                                         : gpu::ShaderTarget::Spirv;
+    if (gpu::SourcesPrepared(target)) return;
     int64_t start = NowMs();
     g_shaders.threads = ShaderThreads();
-    std::vector<gpu::SourceBuild> builds = gpu::SourceBuilds(g_shaders.threads, true);
-    LOGR("Shaders: %zu builds missing for the three renderers, found in %lld ms", builds.size(),
+    std::vector<gpu::SourceBuild> builds = gpu::SourceBuilds(target, g_shaders.threads, true);
+    LOGR("Shaders: %zu builds missing for %s, found in %lld ms", builds.size(), RendererName(Get().renderer),
          static_cast<long long>(NowMs() - start));
     if (builds.empty()) {
-        gpu::MarkSourcesPrepared();
+        gpu::MarkSourcesPrepared(target);
         return;
     }
-    const char* chosen = Get().renderer == Renderer::D3D12 ? "D3D12" : Get().renderer == Renderer::D3D11 ? "D3D11" : "Vulkan";
-    std::stable_partition(builds.begin(), builds.end(),
-                          [&](const gpu::SourceBuild& b) { return std::string_view(b.renderer) == chosen; });
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
     g_shaders.total = builds.size();
     g_shaders.start = NowMs();
@@ -1055,7 +1055,7 @@ void PrepareShaders(const GameFiles& game) {
     LOGR("Shaders: %zu of %zu built (%zu failed) on %u threads in %lld ms%s", g_shaders.done.load(), builds.size(),
          g_shaders.failed.load(), g_shaders.threads, static_cast<long long>(NowMs() - g_shaders.start),
          g_shaders.cancel ? ", stopped" : "");
-    if (!g_shaders.cancel && !g_shaders.failed) gpu::MarkSourcesPrepared();
+    if (!g_shaders.cancel && !g_shaders.failed) gpu::MarkSourcesPrepared(target);
 }
 
 namespace {

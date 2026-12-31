@@ -585,6 +585,22 @@ struct PipelineBuilds {
     std::atomic<bool> ready{false};
 };
 
+// the pipelines of an MSAA to come
+struct PipelinesAhead {
+    struct Making {
+        PipelineKey key;
+        const std::vector<uint8_t>* vs;  // in set
+        const std::vector<uint8_t>* ps;
+    };
+    uint32_t msaa_set = 0;
+    uint32_t msaa = 1;
+    Recipes::Set set;
+    std::vector<Making> making;
+    std::atomic<size_t> left{0};
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> done{false};
+};
+
 // reused once the frame's fence passes
 struct ChunkRing {
     VkDeviceSize size = 0;
@@ -864,6 +880,7 @@ private:
     bool InitUi();
     static PFN_vkVoidFunction UiFunction(const char* name, void* self);
     void LoadPipelineCache();
+    void PrepareAhead(uint32_t msaa_set);
     void OpenGuestMemory();
     bool host_import_ = false;
     StillBuffers still_;
@@ -935,12 +952,17 @@ private:
     VkShaderModule Module(Variant& v);
     VkShaderModule Module(const void* code, size_t size) const;
     bool Async() const { return app::Get().async_shaders && !cap_; }
-    VkPipeline EnsurePipeline(const PipelineKey& k, const StateKey& state, bool strip_cut, Variant& vs, Variant* ps);
-    PipelineKey KeyOf(const RecipeState& r) const;
-    void RecordRecipe(const PipelineKey& k, const StateKey& state, bool strip_cut, const Variant& vs,
-                      const Variant* ps);
-    VkPipeline FindPipeline(uint64_t key, const PipelineKey& k, const StateKey& state, bool strip_cut, Variant& vs,
-                            Variant* ps);
+    struct Bound;
+    // the title's draw, recorded for the next start
+    struct Drawn {
+        const State* state;
+        const StateKey* key;
+        const Bound* bound;
+        bool strip_cut;
+    };
+    VkPipeline EnsurePipeline(const PipelineKey& k, const Drawn& drawn, Variant& vs, Variant* ps);
+    PipelineKey KeyOf(const RecipeState& r, uint32_t msaa) const;
+    VkPipeline FindPipeline(uint64_t key, const PipelineKey& k, const Drawn& drawn, Variant& vs, Variant* ps);
     void TakeBuilt();
     VkPipeline MakePipeline(const PipelineKey& k, VkShaderModule vs, VkShaderModule ps) const;
     VkPipeline EnsurePass(Pass p, VkFormat format, uint32_t samples = 1);
@@ -1051,7 +1073,7 @@ private:
     void ResetHooks();
 
     // a query per draw while the title counts, summed
-    uint32_t BeginCountedDraw();
+    uint32_t BeginCountedDraw(const Target& tested);
     void EndCountedDraw(uint32_t q);
 
     // F3 capture
@@ -1153,7 +1175,6 @@ private:
 
     std::unordered_map<uint64_t, Target> targets_;
     ShrunkTargets shrunk_;
-    float drawn_scale_ = 1;  // of the last draw's targets
     // a shrunk scene is stretched back smoothly
     bool Stretched(const xenos::TextureFetch& t) const {
         if (scale_ >= 1) return false;
@@ -1186,6 +1207,7 @@ private:
     std::vector<Variant*> moduled_;
     std::shared_ptr<PipelineBuilds> builds_ = std::make_shared<PipelineBuilds>();
     std::unordered_set<uint64_t> building_;  // pipelines on the build threads
+    std::shared_ptr<PipelinesAhead> ahead_;  // null when the setting is applied
     std::atomic<uint64_t> pipelines_made_ = 0;
     uint64_t pipelines_saved_ = 0;
     std::chrono::steady_clock::time_point cache_saved_ = std::chrono::steady_clock::now();
@@ -1200,7 +1222,7 @@ private:
         bool open = false;
         std::vector<uint32_t> draws;
         uint64_t value = 0;
-        float scale = 1;
+        float per_title = 1;  // host samples for each of the title's
     };
     std::vector<TitleQuery> title_queries_ = std::vector<TitleQuery>(kQuerySlots);
     std::vector<uint32_t> open_queries_;
@@ -1510,6 +1532,8 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     memory_.Init(physical_, device_);
     OpenGuestMemory();
     if (!CreateLayouts() || !CreateFrames() || !CreateSwapChain()) return false;
+    msaa_set_ = app::Get().msaa;
+    msaa_ = Samples(msaa_set_);
     LoadPipelineCache();
     LoadRecipes();
     Begin();
@@ -1517,8 +1541,6 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     CreateSamplers();
     if (!EnsurePass(Pass::Resolve, VK_FORMAT_R8G8B8A8_UNORM) || !InitUi()) return false;
     scale_ = std::min(app::RenderScale(guest_h_), float(max_size_) / float(std::max(guest_w_, guest_h_)));
-    msaa_set_ = app::Get().msaa;
-    msaa_ = Samples(msaa_set_);
     Unbind();
     hooks_ = g_render_hooks.get();
     if (hooks_) {
@@ -1957,12 +1979,9 @@ void VulkanBackend::LoadPipelineCache() {
 // earlier runs' pipelines made before the first frame
 void VulkanBackend::LoadRecipes() {
     auto start = std::chrono::steady_clock::now();
-    Recipes& store = Recipes::Shared();
-    std::vector<Recipes::Recipe> recipes = store.Load(ShaderTarget::Spirv);
-    std::vector<std::pair<size_t, size_t>> uses;
-    size_t compiled = 0;
     auto run = [this](size_t n, const std::function<void(size_t)>& job) { pool_.Run(n, job); };
-    std::vector<Recipes::Built> built = store.Build(recipes, ShaderTarget::Spirv, run, uses, compiled);
+    Recipes::Set set = Recipes::Shared().Build(ShaderTarget::Spirv, run);
+    const std::vector<Recipes::Built>& built = set.built;
     PrecompileSources(ShaderTarget::Spirv);
     std::vector<VkShaderModule> modules(built.size(), VK_NULL_HANDLE);
     std::vector<uint64_t> keys(built.size());
@@ -1973,10 +1992,10 @@ void VulkanBackend::LoadRecipes() {
         keys[i] = Hash64(code.data(), code.size());
     }
     size_t made = 0;
-    pool_.Run(recipes.size(), [&](size_t i) {
-        if (!(recipes[i].state.flags & (kRecipePipeline | kRecipeVulkanOnly))) return;
-        PipelineKey k = KeyOf(recipes[i].state);
-        auto [vs, ps] = uses[i];
+    pool_.Run(set.recipes.size(), [&](size_t i) {
+        if (!set.Whole(i)) return;
+        PipelineKey k = KeyOf(set.recipes[i].state, msaa_);
+        auto [vs, ps] = set.uses[i];
         VkShaderModule pm = ps == SIZE_MAX ? VK_NULL_HANDLE : modules[ps];
         if (!modules[vs] || (ps != SIZE_MAX && !pm)) return;
         k.vs = keys[vs];
@@ -1994,11 +2013,59 @@ void VulkanBackend::LoadRecipes() {
     for (VkShaderModule m : modules) vkDestroyShaderModule(device_, m, nullptr);
     // a refused one is tried again by its draw
     std::erase_if(pipelines_, [](const auto& e) { return !e.second; });
-    size_t count = recipes.size();
-    if (compiled || made) SavePipelineCache(true);
+    if (set.compiled || made) SavePipelineCache(true);
     auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-    LOGR("Vulkan: %zu recipes, %zu variants (%zu compiled), %zu pipelines made from them in %lld ms", count,
-         built.size(), compiled, made, static_cast<long long>(took.count()));
+    LOGR("Vulkan: %zu recipes, %zu variants (%zu compiled), %zu pipelines made from them in %lld ms",
+         set.recipes.size(), built.size(), set.compiled, made, static_cast<long long>(took.count()));
+}
+
+// on the build threads, the old setting stays on screen meanwhile
+void VulkanBackend::PrepareAhead(uint32_t msaa_set) {
+    if (ahead_) ahead_->cancel = true;
+    ahead_ = std::make_shared<PipelinesAhead>();
+    ahead_->msaa_set = msaa_set;
+    ahead_->msaa = Samples(msaa_set);
+    auto make = [this, builds = builds_, a = ahead_](size_t i) {
+        std::shared_lock lock(builds->lock);
+        if (a->cancel || !builds->alive) return;
+        const PipelinesAhead::Making& m = a->making[i];
+        VkShaderModule vs = Module(m.vs->data(), m.vs->size());
+        VkShaderModule ps = m.ps ? Module(m.ps->data(), m.ps->size()) : VK_NULL_HANDLE;
+        VkPipeline p = vs && (ps || !m.ps) ? MakePipeline(m.key, vs, ps) : VK_NULL_HANDLE;
+        vkDestroyShaderModule(device_, vs, nullptr);
+        vkDestroyShaderModule(device_, ps, nullptr);
+        if (p) {
+            std::lock_guard done(builds->done_lock);
+            builds->done.emplace_back(Hash64(&m.key, sizeof(m.key)), p);
+            builds->ready.store(true, std::memory_order_release);
+        }
+        if (--a->left == 0) a->done = true;
+    };
+    Post([this, builds = builds_, a = ahead_, make] {
+        if (a->cancel) return;
+        a->set = Recipes::Shared().Build(ShaderTarget::Spirv, [](size_t n, const std::function<void(size_t)>& job) {
+            for (size_t i = 0; i < n; i++) job(i);
+        });
+        std::shared_lock lock(builds->lock);
+        if (a->cancel || !builds->alive) return;
+        std::unordered_set<uint64_t> seen;
+        for (size_t i = 0; i < a->set.recipes.size(); i++) {
+            if (!a->set.Whole(i)) continue;
+            const std::vector<uint8_t>& vs = a->set.Vs(i);
+            const std::vector<uint8_t>* ps = a->set.Ps(i);
+            PipelineKey k = KeyOf(a->set.recipes[i].state, a->msaa);
+            k.vs = Hash64(vs.data(), vs.size());
+            k.ps = ps ? Hash64(ps->data(), ps->size()) : 0;
+            if (seen.insert(Hash64(&k, sizeof(k))).second) a->making.push_back({k, &vs, ps});
+        }
+        {
+            std::lock_guard shared(lane_lock_);
+            std::erase_if(a->making, [&](const auto& m) { return pipelines_.contains(Hash64(&m.key, sizeof(m.key))); });
+        }
+        a->left = a->making.size();
+        if (a->making.empty()) a->done = true;
+        for (size_t i = 0; i < a->making.size(); i++) Post([make, i] { make(i); }, true);
+    }, true);
 }
 
 // written via a temp file, so a crash keeps the last one
@@ -2837,7 +2904,8 @@ VkShaderModule VulkanBackend::Module(Variant& v) {
     return v.module;
 }
 
-PipelineKey VulkanBackend::KeyOf(const RecipeState& r) const {
+// a recipe's key at an MSAA, without its shaders
+PipelineKey VulkanBackend::KeyOf(const RecipeState& r, uint32_t msaa) const {
     PipelineKey k;
     std::copy(std::begin(r.blend), std::end(r.blend), k.blend);
     k.color_mask = r.color_mask;
@@ -2846,7 +2914,7 @@ PipelineKey VulkanBackend::KeyOf(const RecipeState& r) const {
         k.colors[i] = r.colors[i] ? Vk(DXGI_FORMAT(r.colors[i])) : VK_FORMAT_UNDEFINED;
     }
     k.depth = r.depth ? kDepthFormat : VK_FORMAT_UNDEFINED;
-    k.samples = r.samples;
+    k.samples = r.samples > 1 ? msaa : 1;
     k.topology = uint32_t(r.topology == 1   ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
                           : r.topology == 2 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
                                             : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
@@ -2854,50 +2922,19 @@ PipelineKey VulkanBackend::KeyOf(const RecipeState& r) const {
     return k;
 }
 
-uint32_t ColorFormatOf(VkFormat f) {
-    if (f == VK_FORMAT_UNDEFINED) return 0;
-    for (uint32_t i = 0; i < 16; i++) {
-        if (Vk(ColorFormat(i)) == f) return ColorFormat(i);
-    }
-    return 0;
-}
-
-void VulkanBackend::RecordRecipe(const PipelineKey& k, const StateKey& state, bool strip_cut, const Variant& vs,
-                                 const Variant* ps) {
-    RecipeState r;
-    std::copy(std::begin(state.blend), std::end(state.blend), r.blend);
-    r.color_mask = state.color_mask;
-    r.color_control = state.color_control;
-    r.depth_control = state.depth_control;
-    r.stencil = state.stencil;
-    r.su_mode = state.su_mode;
-    r.poly_offset[0] = state.poly_offset[0];
-    r.poly_offset[1] = state.poly_offset[1];
-    for (uint32_t i = 0; i < kColorSlots && i < 4; i++) r.colors[i] = ColorFormatOf(k.colors[i]);
-    r.depth = k.depth != VK_FORMAT_UNDEFINED;
-    r.samples = k.samples;
-    r.topology = k.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST  ? 1
-                 : k.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2
-                                                                 : 3;
-    r.strip_cut = strip_cut;
-    r.flags = kRecipePipeline;
-    Recipes::Shared().Record(vs.source, vs.opt, ps ? ps->source : nullptr, ps ? &ps->opt : nullptr, r);
-}
-
 // null while it builds or when the driver refuses it
-VkPipeline VulkanBackend::EnsurePipeline(const PipelineKey& k, const StateKey& state, bool strip_cut, Variant& vs,
-                                         Variant* ps) {
+VkPipeline VulkanBackend::EnsurePipeline(const PipelineKey& k, const Drawn& drawn, Variant& vs, Variant* ps) {
     Lane& l = L();
     if (l.last_pipeline && std::memcmp(&l.last_key, &k, sizeof(k)) == 0) return l.last_pipeline;
     std::lock_guard lock(lane_lock_);
     l.last_key = k;
-    l.last_pipeline = FindPipeline(Hash64(&k, sizeof(k)), k, state, strip_cut, vs, ps);
+    l.last_pipeline = FindPipeline(Hash64(&k, sizeof(k)), k, drawn, vs, ps);
     return l.last_pipeline;
 }
 
 // under lane_lock_; async: built aside, draws skipped until made
-VkPipeline VulkanBackend::FindPipeline(uint64_t key, const PipelineKey& k, const StateKey& state, bool strip_cut,
-                                       Variant& vs, Variant* ps) {
+VkPipeline VulkanBackend::FindPipeline(uint64_t key, const PipelineKey& k, const Drawn& drawn, Variant& vs,
+                                       Variant* ps) {
     if (builds_->ready.load(std::memory_order_acquire)) TakeBuilt();
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
@@ -2905,7 +2942,13 @@ VkPipeline VulkanBackend::FindPipeline(uint64_t key, const PipelineKey& k, const
     VkShaderModule vm = Module(vs);
     VkShaderModule pm = ps ? Module(*ps) : VK_NULL_HANDLE;
     if (!vm || (ps && !pm)) return pipelines_[key] = VK_NULL_HANDLE;
-    if (!ps || ps->source) RecordRecipe(k, state, strip_cut, vs, ps);
+    if (drawn.state) {
+        uint32_t topology = k.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST  ? 1
+                            : k.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2
+                                                                            : 3;
+        RecipeState r = RecipeOf(*drawn.state, *drawn.key, *drawn.bound, topology, drawn.strip_cut);
+        Recipes::Shared().Record(vs.source, vs.opt, ps ? ps->source : nullptr, ps ? &ps->opt : nullptr, r);
+    }
     auto make = [this, k, vm, pm] { return MakePipeline(k, vm, pm); };
     g_perf.pipelines++;
     if (!Async()) {
@@ -3635,7 +3678,6 @@ bool VulkanBackend::FindTargets(const State& s, const ShaderInfo& ps, Bound& b, 
     b.ds = ds;
     out.depth = ds ? &ds->img : nullptr;
     b.scale = b.rt ? b.rt->scale : ds->scale;
-    drawn_scale_ = b.scale;
     b.samples = b.rt ? b.rt->samples : ds->samples;
     return true;
 }
@@ -4347,7 +4389,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     pk.wireframe = wireframe_ && Bits(k.su_mode, 3, 2) && Bits(k.su_mode, 5, 3) == 1;
     bool strip = topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
     bool strip_cut = strip && Bits(s.Reg(kPaSuScModeCntl), 21, 1);
-    VkPipeline pipeline = EnsurePipeline(pk, k, strip_cut, *vs, ps);
+    VkPipeline pipeline = EnsurePipeline(pk, {&s, &k, &bound, strip_cut}, *vs, ps);
     if (!pipeline) return skip("pipeline still building or failed");
     g_perf.draws++;
 
@@ -4378,7 +4420,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& given) {
     if (Latch(L().binds.index_offset, L().index_offset) || buffer_changed) {
         vkCmdBindIndexBuffer(cmd, L().index_buffer, L().index_offset, VK_INDEX_TYPE_UINT32);
     }
-    uint32_t query = BeginCountedDraw();
+    uint32_t query = BeginCountedDraw(bound.ds ? *bound.ds : *bound.rt);
     if (bounded) {
         for (const VolumePart& p : L().cut.parts) {
             vkCmdSetDepthBounds(cmd, p.near_z, p.far_z);
@@ -5065,7 +5107,7 @@ void VulkanBackend::Present(const uint32_t front[6]) {
     ApplySettings();
 }
 
-// render scale or MSAA changed: targets remade
+// a new MSAA waits for its pipelines
 void VulkanBackend::ApplySettings() {
     float scale = std::min(app::RenderScale(guest_h_), float(max_size_) / float(std::max(guest_w_, guest_h_)));
     bool remade = false;
@@ -5075,10 +5117,22 @@ void VulkanBackend::ApplySettings() {
         remade = true;
         LOGR("Vulkan: render scale %.3f", scale_);
     }
-    if (app::Get().msaa != msaa_set_) {
+    const uint32_t msaa = app::Get().msaa;
+    if (msaa == msaa_set_) {
+        if (ahead_) ahead_->cancel = true;
+        ahead_.reset();
+    } else if (!ahead_ || ahead_->msaa_set != msaa) {
+        PrepareAhead(msaa);
+    } else if (ahead_->done) {
+        {
+            std::lock_guard shared(lane_lock_);
+            TakeBuilt();
+        }
         DropTargets();
-        msaa_set_ = app::Get().msaa;
-        msaa_ = Samples(msaa_set_);
+        msaa_set_ = msaa;
+        msaa_ = ahead_->msaa;
+        LOGR("Vulkan: MSAA %ux, %zu pipelines made ahead", msaa_, ahead_->making.size());
+        ahead_.reset();
         remade = true;
     }
     if (!hooks_) return;
@@ -5253,7 +5307,7 @@ bool VulkanBackend::Redraw(const std::string& pixel_hlsl, Picture& out) {
     k.colors[0] = to.img->format;
     k.depth = VK_FORMAT_UNDEFINED;
     k.samples = 1;
-    VkPipeline pipeline = EnsurePipeline(k, {}, false, *d.vs, ps.get());
+    VkPipeline pipeline = EnsurePipeline(k, {}, *d.vs, ps.get());
     if (!pipeline) return false;
     BeginRendering(*to.img, to.attach);
     vkCmdBindPipeline(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -5404,7 +5458,7 @@ void VulkanBackend::CapShader(const Shader* sh, const ShaderOptions& opt, const 
 }
 
 
-uint32_t VulkanBackend::BeginCountedDraw() {
+uint32_t VulkanBackend::BeginCountedDraw(const Target& tested) {
     if ((open_queries_.empty() && !cap_) || !query_pool_) return UINT32_MAX;
     uint32_t q = query_next_;
     if (query_value_[q] > Completed()) return UINT32_MAX;
@@ -5415,6 +5469,7 @@ uint32_t VulkanBackend::BeginCountedDraw() {
     for (uint32_t open : open_queries_) {
         title_queries_[open].draws.push_back(q);
         title_queries_[open].value = value_ + 1;
+        title_queries_[open].per_title = tested.SamplesPerTitle();
     }
     return q;
 }
@@ -5438,7 +5493,6 @@ void VulkanBackend::EndQuery(uint32_t q) {
     TitleQuery& t = title_queries_[q];
     if (!t.open) return;
     t.open = false;
-    t.scale = drawn_scale_;
     std::erase(open_queries_, q);
 }
 
@@ -5457,7 +5511,7 @@ bool VulkanBackend::QueryResult(uint32_t q, uint32_t& samples) {
         VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
         if (vkGetQueryPoolResults(device_, query_pool_, d, 1, sizeof(n), &n, sizeof(n), flags) == VK_SUCCESS) sum += n;
     }
-    samples = TitleSamples(sum, t.scale);
+    samples = TitleSamples(sum, t.per_title);
     return true;
 }
 

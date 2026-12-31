@@ -241,7 +241,12 @@ void AddSources(const toml::table& config, const fs::path& assets, const fs::pat
 }
 
 int Build(const fs::path& out) {
-    std::vector<gpu::SourceBuild> missing = gpu::SourceBuilds(Threads(), true);
+    std::vector<gpu::SourceBuild> missing;
+    std::vector<gpu::SourceBuild> all;
+    for (size_t t = 0; t < gpu::kShaderTargets; t++) {
+        for (gpu::SourceBuild& b : gpu::SourceBuilds(ShaderTarget(t), Threads(), true)) missing.push_back(std::move(b));
+        for (gpu::SourceBuild& b : gpu::SourceBuilds(ShaderTarget(t), Threads(), false)) all.push_back(std::move(b));
+    }
     std::printf("%zu shader builds for the three renderers\n", missing.size());
     std::fflush(stdout);
     std::atomic<size_t> done = 0;
@@ -255,16 +260,14 @@ int Build(const fs::path& out) {
     });
 
     Compiled compiled[gpu::kShaderTargets];
-    for (const gpu::SourceBuild& b : gpu::SourceBuilds(Threads(), false)) {
+    for (const gpu::SourceBuild& b : all) {
         gpu::HlslKey key = gpu::KeyHlsl(b.hlsl, b.profile);
         std::vector<uint8_t> code;
         if (gpu::FindDxil(key, code, b.target)) compiled[size_t(b.target)][key.key] = {key, std::move(code)};
     }
     for (size_t t = 0; t < gpu::kShaderTargets; t++) {
-        std::vector<gpu::Recipes::Recipe> recipes = gpu::Recipes::Shared().Load(ShaderTarget(t));
-        std::vector<std::pair<size_t, size_t>> uses;
-        size_t made = 0;
-        for (gpu::Recipes::Built& b : gpu::Recipes::Shared().Build(recipes, ShaderTarget(t), Run, uses, made)) {
+        gpu::Recipes::Set set = gpu::Recipes::Shared().Build(ShaderTarget(t), Run);
+        for (gpu::Recipes::Built& b : set.built) {
             if (b.code.empty()) failed++;
             else compiled[t][b.key.key] = {b.key, std::move(b.code)};
         }

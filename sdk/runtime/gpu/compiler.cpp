@@ -582,7 +582,7 @@ std::filesystem::path CacheDir() {
             else if (!std::filesystem::exists(cache / name, ec))
                 std::filesystem::rename(share / name, cache / name, ec);
         }
-        std::filesystem::remove(share / "shaders_prepared.txt", ec);
+        for (const std::filesystem::path& p : {share, cache}) std::filesystem::remove(p / "shaders_prepared.txt", ec);
         std::filesystem::remove(share, ec);  // only when empty
         return cache;
     }();

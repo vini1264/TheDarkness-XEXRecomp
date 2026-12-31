@@ -505,6 +505,7 @@ public:
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
+    void RunQueries(const Target& tested);
     bool Lost() override { return lost_.load(std::memory_order_relaxed); }
 
     // RenderContext
@@ -734,7 +735,6 @@ private:
 
     std::unordered_map<uint64_t, Target> targets_;
     ShrunkTargets shrunk_;
-    float drawn_scale_ = 1;  // of the last draw's targets
     // a shrunk scene is stretched back smoothly
     bool Stretched(const xenos::TextureFetch& t) const {
         if (scale_ >= 1) return false;
@@ -776,8 +776,9 @@ private:
     ComPtr<ID3D11RasterizerState> pass_raster_;
     ComPtr<ID3D11DepthStencilState> pass_depth_[2];
     std::vector<ComPtr<ID3D11Query>> queries_ = std::vector<ComPtr<ID3D11Query>>(kQuerySlots);
-    std::vector<uint8_t> open_ = std::vector<uint8_t>(kQuerySlots);
-    std::vector<float> query_scales_ = std::vector<float>(kQuerySlots, 1.0f);
+    std::vector<uint32_t> open_queries_;
+    std::vector<uint8_t> running_ = std::vector<uint8_t>(kQuerySlots);  // from the first of the title's draws
+    std::vector<float> per_title_ = std::vector<float>(kQuerySlots, 1.0f);  // host samples for each of its own
 
     struct LastVariant {
         Shader* shader = nullptr;
@@ -1331,15 +1332,11 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt, const Fe
 // earlier runs' variants, compiled before the first frame
 void D3D11Backend::LoadRecipes() {
     auto start = std::chrono::steady_clock::now();
-    Recipes& store = Recipes::Shared();
-    std::vector<Recipes::Recipe> recipes = store.Load(ShaderTarget::Dxbc);
-    std::vector<std::pair<size_t, size_t>> uses;
-    size_t compiled = 0;
     auto run = [this](size_t n, const std::function<void(size_t)>& job) { pool_.Run(n, job); };
-    size_t variants = store.Build(recipes, ShaderTarget::Dxbc, run, uses, compiled).size();
+    Recipes::Set set = Recipes::Shared().Build(ShaderTarget::Dxbc, run);
     PrecompileSources(ShaderTarget::Dxbc);
     auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
-    LOGR("D3D11: %zu variant recipes (%zu compiled) in %lld ms", variants, compiled,
+    LOGR("D3D11: %zu variant recipes (%zu compiled) in %lld ms", set.built.size(), set.compiled,
          static_cast<long long>(took.count()));
 }
 
@@ -1892,24 +1889,11 @@ void D3D11Backend::BindTextures(const State& s, const ShaderInfo& info, ShaderSt
 void D3D11Backend::RecordRecipe(const State& s, const ShaderOptions& vs_opt, const ShaderOptions* ps_opt,
                                 const StateKey& k, const Bound& b, D3D_PRIMITIVE_TOPOLOGY topo, const Variant* vsv,
                                 const Variant* psv) {
-    RecipeState r;
-    std::copy(std::begin(k.blend), std::end(k.blend), r.blend);
-    r.color_mask = k.color_mask;
-    r.color_control = k.color_control;
-    r.depth_control = k.depth_control;
-    r.stencil = k.stencil;
-    r.su_mode = k.su_mode;
-    r.poly_offset[0] = k.poly_offset[0];
-    r.poly_offset[1] = k.poly_offset[1];
-    std::copy(std::begin(b.colors), std::end(b.colors), r.colors);
-    r.depth = b.ds != nullptr;
-    r.samples = b.rt ? b.rt->samples : b.ds->samples;
-    r.topology = topo == D3D_PRIMITIVE_TOPOLOGY_POINTLIST                                        ? 1
-                 : topo == D3D_PRIMITIVE_TOPOLOGY_LINELIST || topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP ? 2
-                                                                                                    : 3;
+    uint32_t topology = topo == D3D_PRIMITIVE_TOPOLOGY_POINTLIST                                          ? 1
+                        : topo == D3D_PRIMITIVE_TOPOLOGY_LINELIST || topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP ? 2
+                                                                                                         : 3;
     bool strip = topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-    r.strip_cut = strip && Bits(s.Reg(kPaSuScModeCntl), 21, 1);
-    r.flags = kRecipePipeline;
+    RecipeState r = RecipeOf(s, k, b, topology, strip && Bits(s.Reg(kPaSuScModeCntl), 21, 1));
     if (last_recipe_.vs == vsv && last_recipe_.ps == psv && std::memcmp(&last_recipe_.r, &r, sizeof(r)) == 0) return;
     last_recipe_ = {r, vsv, psv};
     uint64_t key = Hash64(&r, sizeof(r), s.vs->hash ^ (s.ps ? s.ps->hash * 31 : 0));
@@ -1960,7 +1944,6 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
     if (!count && !ds) return false;
     b.ds = ds;
     b.scale = b.rt ? b.rt->scale : ds->scale;
-    drawn_scale_ = b.scale;
     ID3D11DepthStencilView* dsv = ds ? ds->dsv.Get() : nullptr;
     bool views = Latch(binds_.rtv, rtv);
     if (Latch(binds_.dsv, dsv) || views) ctx_->OMSetRenderTargets(4, rtv, dsv);
@@ -2385,6 +2368,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& given) {
     ComPtr<ID3D11Query> counted;
     D3D11_QUERY_DESC qd{D3D11_QUERY_OCCLUSION, 0};
     if (cap_ && SUCCEEDED(dev_->CreateQuery(&qd, &counted))) ctx_->Begin(counted.Get());
+    RunQueries(bound.ds ? *bound.ds : *bound.rt);
     ctx_->DrawIndexed(count, 0, 0);
     if (counted) {
         ctx_->End(counted.Get());
@@ -3428,24 +3412,32 @@ void D3D11Backend::BeginQuery(uint32_t q) {
         D3D11_QUERY_DESC qd{D3D11_QUERY_OCCLUSION, 0};
         if (FAILED(dev_->CreateQuery(&qd, &queries_[q]))) return;
     }
-    open_[q] = 1;
-    ctx_->Begin(queries_[q].Get());
+    if (std::find(open_queries_.begin(), open_queries_.end(), q) == open_queries_.end()) open_queries_.push_back(q);
+    running_[q] = 0;
+}
+
+// from the title's draw on: the renderer's own passes would count
+void D3D11Backend::RunQueries(const Target& tested) {
+    for (uint32_t q : open_queries_) {
+        per_title_[q] = tested.SamplesPerTitle();
+        if (!std::exchange(running_[q], uint8_t(1))) ctx_->Begin(queries_[q].Get());
+    }
 }
 
 void D3D11Backend::EndQuery(uint32_t q) {
     q %= kQuerySlots;
-    if (!open_[q]) return;
-    open_[q] = 0;
-    query_scales_[q] = drawn_scale_;
+    if (!std::erase(open_queries_, q)) return;
+    if (!running_[q]) ctx_->Begin(queries_[q].Get());  // counts none
     ctx_->End(queries_[q].Get());
 }
 
 bool D3D11Backend::QueryResult(uint32_t q, uint32_t& samples) {
     q %= kQuerySlots;
-    if (open_[q] || !queries_[q]) return false;
+    bool open = std::find(open_queries_.begin(), open_queries_.end(), q) != open_queries_.end();
+    if (open || !queries_[q]) return false;
     UINT64 count = 0;
     if (ctx_->GetData(queries_[q].Get(), &count, sizeof(count), 0) != S_OK) return false;
-    samples = TitleSamples(count, query_scales_[q]);
+    samples = TitleSamples(count, per_title_[q]);
     return true;
 }
 

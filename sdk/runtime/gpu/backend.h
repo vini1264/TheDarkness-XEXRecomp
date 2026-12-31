@@ -19,11 +19,6 @@ constexpr bool kWideTaps = false;      // HeldResolve keeps the glows at 1x inst
 constexpr bool kBarycentrics = false;  // the prebuilt shaders go without
 constexpr uint32_t kQuerySlots = 4096;  // occlusion query numbers wrap here
 
-inline uint32_t TitleSamples(uint64_t host, float scale) {
-    double title = scale != 1.0f ? double(host) / (double(scale) * double(scale)) : double(host);
-    return title + 0.5 < double(UINT32_MAX) ? uint32_t(title + 0.5) : UINT32_MAX;
-}
-
 inline bool LookupResolve(uint32_t w, uint32_t h) { return (w < h ? w : h) <= 32; }
 // a lookup table is read by colour, not by screen position
 inline bool SceneCopy(uint32_t w, uint32_t h, uint32_t faces) { return faces == 1 && !LookupResolve(w, h); }
