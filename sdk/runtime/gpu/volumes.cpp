@@ -207,7 +207,7 @@ void Range(const Volume& v, const Volume::Piece& p, const VolumeSpace& space, fl
 }  // namespace
 
 bool IsVolume(const State& s, const DrawArgs& a) {
-    if (!app::kGame.volume || s.ps || a.prim != kPrimTriangleList || !a.indices) return false;
+    if (!app::kGame.volume || s.ps || a.prim != kPrimTriangleList || !a.indices || a.joined) return false;
     if (a.count < kLeastIndices || a.count % 3 || !a.streams || !a.streams[0].data) return false;
     uint32_t c = s.Reg(kRbDepthControl);
     uint32_t m = s.Reg(kPaSuScModeCntl);

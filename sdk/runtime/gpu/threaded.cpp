@@ -26,6 +26,8 @@
 #include "gpu/backend.h"
 #include "gpu/capture.h"
 #include "gpu/memexport.h"
+#include "gpu/render_hooks.h"
+#include "gpu/volumes.h"
 #include "gpu/xenos_format.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -72,6 +74,7 @@ constexpr size_t kWakeBatch = 32;
 constexpr size_t kRunBatch = 32;
 constexpr size_t kBatchDraws = 2048;
 constexpr uint32_t kSpins = 4096;
+constexpr uint32_t kJoinedIndices = 1 << 14;
 
 enum class Op { Draw, Clear, Resolve, Copy, Present, BeginQuery, EndQuery, Poll, Signal, Job, Hook };
 
@@ -305,7 +308,7 @@ void CopyDraw(const DrawArgs& a, size_t stream_count, bool whole, Command& c) {
 
     c.data.resize(total);
     if (index_bytes) {
-        std::memcpy(c.data.data(), a.indices, index_bytes);
+        if (!a.joined) std::memcpy(c.data.data(), a.indices, index_bytes);
         c.draw.indices = c.data.data();
     }
     for (StreamFetch& sf : c.streams) {
@@ -316,6 +319,31 @@ void CopyDraw(const DrawArgs& a, size_t stream_count, bool whole, Command& c) {
         sf.first = span.first;
         sf.size = span.end;
     }
+}
+
+// a draw unlike c only in its indices goes into c
+bool JoinDraw(const State& s, const DrawArgs& a, size_t stream_count, Command& c) {
+    DrawArgs& to = c.draw;
+    auto whole = [](const DrawArgs& d) {
+        return d.fenced && d.prim == kPrimTriangleList && d.indices && d.count && d.count % 3 == 0;
+    };
+    if (!whole(to) || !whole(a) || to.count + a.count > kJoinedIndices) return false;
+    if (a.index32 != to.index32 || a.index_endian != to.index_endian || a.base_vertex != to.base_vertex ||
+        a.both_faces != to.both_faces || IsVolume(s, a) || IsVolume(s, to)) {
+        return false;
+    }
+    if (!a.streams || c.streams.size() != stream_count ||
+        std::memcmp(a.streams, c.streams.data(), stream_count * sizeof(StreamFetch)) != 0) {
+        return false;
+    }
+    size_t index = a.index32 ? 4 : 2;
+    size_t at = to.count * index;
+    if (!to.joined) c.data.assign(to.indices, to.indices + at);
+    c.data.insert(c.data.end(), a.indices, a.indices + a.count * index);
+    to.joined = true;
+    to.indices = c.data.data();
+    to.count += a.count;
+    return true;
 }
 
 void CopyBlocks(const uint8_t* from, uint8_t* to, const uint64_t (&mask)[4]) {
@@ -352,7 +380,7 @@ bool HoldDraw(const Command& c, bool whole) {
     int64_t low = 0;
     int64_t high = UINT32_MAX;
     bool any = whole || VertexRange(a, low, high);
-    bool held = !a.indices || hold(a.indices, uint64_t(a.count) * (a.index32 ? 4 : 2));
+    bool held = !a.indices || a.joined || hold(a.indices, uint64_t(a.count) * (a.index32 ? 4 : 2));
     for (const StreamFetch& sf : c.streams) {
         uint32_t stride = std::max(sf.fetch.stride, 4u);
         uint64_t first = std::max<uint64_t>(uint64_t(std::max<int64_t>(low, 0)) * stride, sf.first);
@@ -444,8 +472,14 @@ public:
             AddFetchBlocks(ps, fetches[0]);
         }
         recorded_banks_.Record(s, *c, consts, fetches);
-        CopyDraw(a, vs.fetches.size(), vs.fetch_anywhere, *c);
         ExportStream e = FindExportStream(s);
+        bool same = c->rest_same && c->changes.empty() && !e.count && !g_calls && !g_render_hooks;
+        if (same && !pending_.empty() && pending_.back()->op == Op::Draw && pending_.back()->banks == c->banks &&
+            JoinDraw(s, a, vs.fetches.size(), *pending_.back())) {
+            spare_.push_back(std::move(c));
+            return;
+        }
+        CopyDraw(a, vs.fetches.size(), vs.fetch_anywhere, *c);
         if (e.count) exports_.insert(e.base);
         Push(std::move(c));
     }

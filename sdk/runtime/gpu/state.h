@@ -103,8 +103,11 @@ struct DrawArgs {
     const StreamFetch* streams = nullptr;
     StreamFetch corners;  // tessellated: the shader's last fetch
     bool fenced = false;  // kept until a fence past the draw passes
+    bool joined = false;  // indices of several draws, copied from the title's memory
     bool both_faces = false;  // quads made from a rectangle list: the console culls no rectangle
     uint64_t fences = 0;
+
+    bool IndicesStay() const { return fenced && !joined; }
 };
 
 enum : uint32_t { kClearColors = 0xF, kClearZ = 0x10, kClearStencil = 0x20 };

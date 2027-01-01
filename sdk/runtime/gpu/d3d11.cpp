@@ -2006,7 +2006,7 @@ bool D3D11Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_
     bool same = range && kept.epoch == upload_epoch_;
     bool held = !same && range && kept.watch.ring == data_.epoch && KeptUnwritten(kept.watch);
     uint32_t offset = kept.offset;
-    if (a.fenced && (same || held)) {
+    if (a.IndicesStay() && (same || held)) {
         if (held) kept.watch.rewrites = 0;
         min = kept.min;
         max = kept.max;
@@ -2017,7 +2017,7 @@ bool D3D11Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_
         KeptWatch watch;
         watch.rewrites = rewrites;
         watch.ring = data_.epoch;
-        if (a.fenced) WatchKept(watch, a.indices, uint64_t(a.count) * (a.index32 ? 4 : 2));
+        if (a.IndicesStay()) WatchKept(watch, a.indices, uint64_t(a.count) * (a.index32 ? 4 : 2));
         auto* out = reinterpret_cast<uint32_t*>(ib.cpu);
         xenos::Endian e = xenos::Endian(a.index_endian);
         bool swap16 = e == xenos::Endian::Swap8In16;  // only 8in16 stays within a 16-bit index
@@ -2027,7 +2027,7 @@ bool D3D11Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_
         min = r.min;
         max = r.max;
         offset = ib.offset;
-        if (a.fenced) kept = {a.indices, a.count, format, upload_epoch_, offset, min, max, watch};
+        if (a.IndicesStay()) kept = {a.indices, a.count, format, upload_epoch_, offset, min, max, watch};
     }
     SetIndexBuffer(data_.buffer.Get(), offset);
     return true;

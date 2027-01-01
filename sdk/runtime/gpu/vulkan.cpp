@@ -79,6 +79,7 @@ struct DirectStream {
 };
 constexpr uint64_t kDirectFrames = 2;
 constexpr uint32_t kDirectRewrites = 2;
+constexpr uint64_t kPageRewrites = 8;  // the title fills such a page anew each frame
 constexpr uint32_t kLanes = 9;  // twice the 4-core host's threads, so a late lane takes fewer
 constexpr size_t kLaneDraws = 32;  // 32 beat 64 and 128
 constexpr VkDeviceSize kLaneDataChunk = 8ull << 20;
@@ -3722,7 +3723,7 @@ bool VulkanBackend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32
     KeptIndices& kept = L().kept_indices[KeptSlot(a.indices, a.count, format)];
     bool same = kept.epoch == L().upload_epoch && kept.data == a.indices && kept.count == a.count &&
                 kept.format == format;
-    if (a.fenced && same) {
+    if (a.IndicesStay() && same) {
         min = kept.min;
         max = kept.max;
         L().index_offset = kept.offset;
@@ -3740,7 +3741,7 @@ bool VulkanBackend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32
     max = r.max;
     L().index_buffer = ib.buffer;
     L().index_offset = ib.offset;
-    if (a.fenced) kept = {a.indices, a.count, format, L().upload_epoch, uint32_t(ib.offset), min, max};
+    if (a.IndicesStay()) kept = {a.indices, a.count, format, L().upload_epoch, uint32_t(ib.offset), min, max};
     return true;
 }
 
@@ -4003,9 +4004,9 @@ bool VulkanBackend::DirectStreams(const DrawArgs& a, const ShaderInfo& vs) {
         }
         if (!d.watched) {
             all = false;
-            if (d.rewrites >= kDirectRewrites) continue;
             d.writes_seen = mem::Writes();
             d.write_sum = mem::WriteSum(pa, bytes);
+            if (d.rewrites >= kDirectRewrites || d.write_sum > (bytes / mem::kPage + 1) * kPageRewrites) continue;
             if (!mem::Watch(pa, bytes)) {
                 d.rewrites = kDirectRewrites;
                 continue;

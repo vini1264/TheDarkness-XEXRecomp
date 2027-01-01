@@ -616,6 +616,7 @@ struct DirectStream {
 };
 constexpr uint64_t kDirectFrames = 2;
 constexpr uint32_t kDirectRewrites = 2;
+constexpr uint64_t kPageRewrites = 8;  // the title fills such a page anew each frame
 constexpr uint32_t kRewritesWatched = 4;
 
 bool Unwritten(KeptVertices& k) {
@@ -3311,9 +3312,9 @@ bool D3D12Backend::DirectStreams(const DrawArgs& a, const ShaderInfo& vs) {
         }
         if (!d.watched) {
             all = false;
-            if (d.rewrites >= kDirectRewrites) continue;
             d.writes_seen = mem::Writes();
             d.write_sum = mem::WriteSum(pa, bytes);
+            if (d.rewrites >= kDirectRewrites || d.write_sum > (bytes / mem::kPage + 1) * kPageRewrites) continue;
             if (!mem::Watch(pa, bytes)) {
                 d.rewrites = kDirectRewrites;
                 continue;
@@ -3611,7 +3612,7 @@ bool D3D12Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_
     KeptIndices& kept = L().kept_indices[KeptSlot(a.indices, a.count, format)];
     bool same = kept.epoch == L().upload_epoch && kept.data == a.indices && kept.count == a.count &&
                 kept.format == format;
-    if (a.fenced && same) {
+    if (a.IndicesStay() && same) {
         min = kept.min;
         max = kept.max;
         D3D12_INDEX_BUFFER_VIEW v{kept.gpu, UINT(a.count) * 4, DXGI_FORMAT_R32_UINT};
@@ -3627,7 +3628,7 @@ bool D3D12Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_
     if (r.min > r.max) return false;
     min = r.min;
     max = r.max;
-    if (a.fenced) kept = {a.indices, a.count, format, L().upload_epoch, ib.gpu, min, max};
+    if (a.IndicesStay()) kept = {a.indices, a.count, format, L().upload_epoch, ib.gpu, min, max};
     D3D12_INDEX_BUFFER_VIEW v{ib.gpu, UINT(a.count) * 4, DXGI_FORMAT_R32_UINT};
     L().cl->IASetIndexBuffer(&v);
     return true;
