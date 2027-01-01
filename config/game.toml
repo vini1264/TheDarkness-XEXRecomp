@@ -269,6 +269,31 @@ at = 0x821DE4C8         # the eye too far from its place: how far f0, the most f
 call = "EyeOffWall"
 regs = ["f0", "f9", "f13", "f14"]
 
+[[hook]]
+at = 0x8273126C         # a Darkness head pushed aside by the camera's turn: 1 - its cosine in f0 (darkness_heads.cpp)
+call = "HeadPush"
+regs = ["r1", "f0"]
+
+[[hook]]
+at = 0x82731310         # the push fading: the part of it in f13, seconds f20
+call = "HeadFollow"
+regs = ["f13", "f20"]
+
+[[hook]]
+at = 0x827323CC         # the head following its place, the same
+call = "HeadFollow"
+regs = ["f13", "f20"]
+
+[[hook]]
+at = 0x8273158C         # its slower follow, in state 3: the part in f0
+call = "HeadReach"
+regs = ["f0", "f20"]
+
+[[hook]]
+at = 0x82732588         # and when back from it, seconds f5
+call = "HeadReturn"
+regs = ["f0", "f5"]
+
 # Title Update #1 (TU_1A581VE_0000004000000.0000000000081, in assets as the console downloads it): the whole image
 # linked again, its code moved; the fields of the player and the front end the hooks read moved with it (the same
 # reads in 823FCF68, 821570E8 and 82367F98 matched instruction by instruction)
@@ -292,6 +317,11 @@ sha1 = "e33f7f3aae10b77f7a7be5542ea09fc02636b805"
 0x821579D0 = 0x8215A6E0  # AttachedCopy
 0x82157F00 = 0x8215AB90
 0x82158918 = 0x8215B528
+0x8273126C = 0x8273799C  # HeadPush
+0x82731310 = 0x82737A40  # HeadFollow
+0x827323CC = 0x82738AFC
+0x8273158C = 0x82737CBC  # HeadReach
+0x82732588 = 0x82738CB8  # HeadReturn
 
 [update.data]
 FrontEnd_ScreenW        = 0x414
