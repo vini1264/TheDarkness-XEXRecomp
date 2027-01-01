@@ -294,6 +294,11 @@ at = 0x82732588         # and when back from it, seconds f5
 call = "HeadReturn"
 regs = ["f0", "f5"]
 
+[[hook]]
+at = 0x827E4510         # the mixer's clock behind or ahead by more than f13 seconds is set right (sound_clock.cpp)
+call = "SoundLag"
+regs = ["f13"]
+
 # Title Update #1 (TU_1A581VE_0000004000000.0000000000081, in assets as the console downloads it): the whole image
 # linked again, its code moved; the fields of the player and the front end the hooks read moved with it (the same
 # reads in 823FCF68, 821570E8 and 82367F98 matched instruction by instruction)
@@ -322,6 +327,7 @@ sha1 = "e33f7f3aae10b77f7a7be5542ea09fc02636b805"
 0x827323CC = 0x82738AFC
 0x8273158C = 0x82737CBC  # HeadReach
 0x82732588 = 0x82738CB8  # HeadReturn
+0x827E4510 = 0x827EB800  # SoundLag
 
 [update.data]
 FrontEnd_ScreenW        = 0x414
