@@ -127,8 +127,6 @@ struct ShaderHooks {
 };
 inline const ShaderHooks* g_shader_hooks = nullptr;
 inline bool g_gamma_textures = true;  // off when the title samples none: no check at each fetch
-inline bool g_title_depth = false;    // title_depth for every shader, and the targets hold it too
-inline float HostDepth(float z) { return g_title_depth ? z : 1 - z; }
 
 // DXBC: swizzles in b4; empty layouts read them from b3
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,

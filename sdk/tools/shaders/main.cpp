@@ -331,7 +331,6 @@ int main(int argc, char** argv) {
         toml::table config = toml::parse_file(options["config"]);
         g_folder = fs::absolute(options["folder"]);
         gpu::g_gamma_textures = config["xex"]["gamma_textures"].value_or(true);
-        gpu::g_title_depth = config["xex"]["title_depth"].value_or(false);
         ReadRecipes(options["pipelines"]);
         AddSources(config, options["assets"], options["xex"]);
         if (!record) return Build(options["out"]);

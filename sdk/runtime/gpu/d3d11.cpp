@@ -92,10 +92,9 @@ private:
     HANDLE event_;
 };
 
-// D3D11 compare = console's + 1; depth mostly stored reversed
+// D3D11 compare = console's + 1; depth stored reversed
 D3D11_COMPARISON_FUNC Compare(uint32_t f) { return D3D11_COMPARISON_FUNC(f + 1); }
-D3D11_COMPARISON_FUNC DepthCompare(uint32_t f) {
-    if (g_title_depth) return Compare(f);
+D3D11_COMPARISON_FUNC ReversedCompare(uint32_t f) {
     static const uint8_t kSwap[8] = {0, 4, 2, 6, 1, 5, 3, 7};
     return Compare(kSwap[f & 7]);
 }
@@ -408,11 +407,11 @@ float4 resolve(O i) : SV_Target {
 #else
     float4 c = img.Load(int3(at, 0));
 #endif
-    // depth, below 0 held as the title's, above reversed
-    c = opts.y > 0 ? 1 - c.xxxx : opts.y < 0 ? c.xxxx : c;
+    // depth is held reversed
+    c = opts.y != 0 ? 1 - c.xxxx : c;
     // a 20e4 depth texture keeps 20 mantissa bits, below 2^-14 steps of 2^-34; the console's copy cuts the rest
     float denormal = floor(c.x * 17179869184.0) / 17179869184.0;
-    if (abs(opts.y) > 1) c = c.x < 0.00006103515625 ? denormal : asfloat(asuint(c.x) & 0xFFFFFFF8u);
+    if (opts.y > 1) c = c.x < 0.00006103515625 ? denormal : asfloat(asuint(c.x) & 0xFFFFFFF8u);
     c.rgb *= opts.z != 0 ? opts.z : 1;
     c *= opts.w != 0 ? opts.w : 1;
     // integer texels: the raw value in the format's range, times the fetch's exponent adjust
@@ -443,7 +442,7 @@ float4 blit(O i) : SV_Target {
     c.rgb *= opts.w;
     float3 l = saturate(c.rgb);
     if (opts.x > 0) c.rgb = lerp(1.055 * pow(l, 1 / 2.4) - 0.055, l * 12.92, step(l, 0.0031308));
-    return float4(c.rgb, opts.y != 0 ? c.a : 1);
+    return float4(c.rgb, opts.y > 0 ? c.a : 1);
 }
 #endif
 float clear_depth(O i) : SV_Depth { return colour.x; }
@@ -1241,10 +1240,11 @@ void D3D11Backend::ClearTarget(Target& t, uint32_t flags, const float color[4], 
     if (t.depth) {
         uint32_t f = ((flags & kClearZ) ? D3D11_CLEAR_DEPTH : 0) | ((flags & kClearStencil) ? D3D11_CLEAR_STENCIL : 0);
         if (!f) return;
+        // depth held reversed
         if (rect) {
-            ClearDepthRect(t, flags, HostDepth(z), stencil, *rect);
+            ClearDepthRect(t, flags, 1 - z, stencil, *rect);
         } else {
-            ctx_->ClearDepthStencilView(t.dsv.Get(), f, HostDepth(z), stencil);
+            ctx_->ClearDepthStencilView(t.dsv.Get(), f, 1 - z, stencil);
         }
     } else if (flags & kClearColors) {
         float held[4] = {color[0] / t.range, color[1] / t.range, color[2] / t.range, color[3]};
@@ -1405,7 +1405,7 @@ ID3D11DepthStencilState* D3D11Backend::DepthState(const StateKey& k) {
     D3D11_DEPTH_STENCIL_DESC d{};
     d.DepthEnable = Bits(c, 1, 1);
     d.DepthWriteMask = Bits(c, 2, 1) ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
-    d.DepthFunc = DepthCompare(Bits(c, 4, 3));
+    d.DepthFunc = ReversedCompare(Bits(c, 4, 3));
     d.StencilEnable = Bits(c, 0, 1);
     d.StencilReadMask = UINT8(Bits(k.stencil, 0, 8));
     d.StencilWriteMask = UINT8(Bits(k.stencil, 8, 8));
@@ -1433,7 +1433,7 @@ ID3D11RasterizerState* D3D11Backend::RasterState(const StateKey& k) {
     if (Bits(m, 11, 2)) {
         // 24-bit depth units, negated for reversed depth
         d.DepthBias = -int32_t(k.poly_offset[1] * 16777216.0f);
-        d.SlopeScaledDepthBias = g_title_depth ? k.poly_offset[0] : -k.poly_offset[0];
+        d.SlopeScaledDepthBias = -k.poly_offset[0];
     }
     d.DepthClipEnable = TRUE;
     d.ScissorEnable = TRUE;
@@ -1915,7 +1915,7 @@ void D3D11Backend::FillKeyStates(const State& s, float scale, StateKey& k) const
     if (Bits(k.su_mode, 11, 2)) {
         // console slope per 1/16 guest pixel, host per host pixel
         k.poly_offset[0] = s.RegF(kPaSuPolyOffsetFrontScale) / 16 * scale;
-        if (!g_title_depth) k.poly_offset[1] = s.RegF(kPaSuPolyOffsetFrontScale + 1);
+        k.poly_offset[1] = s.RegF(kPaSuPolyOffsetFrontScale + 1);
     }
 }
 
@@ -2821,7 +2821,6 @@ void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     // 2 cuts depth to the 20e4 of a k_24_8_FLOAT texture
     float depth = src.depth ? 1.0f : 0.0f;
     if (src.depth && xenos::TexFormat(r.dst_format) == xenos::TexFormat::k_24_8_FLOAT) depth = 2;
-    if (g_title_depth) depth = -depth;
     c.opts[1] = depth;
     c.opts[3] = bias;
     c.swizzle[0] = r.swap && !src.depth ? kRedBlueSwizzle : kIdentitySwizzle;
@@ -3373,7 +3372,7 @@ void D3D11Backend::CapSave(ID3D11ShaderResourceView* srv, uint32_t samples, bool
     c.rect[2] = float(w);
     c.rect[3] = float(h);
     c.opts[0] = float(samples);
-    c.opts[1] = !depth ? 0.0f : g_title_depth ? -1.0f : 1.0f;
+    c.opts[1] = depth ? 1.0f : 0.0f;
     D3D11_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
     RECT sc{0, 0, LONG(w), LONG(h)};
     RunPass(pass, rtv.Get(), srv, c, vp, sc);

@@ -418,7 +418,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (!app::PrepareGameCode(game)) return 1;
     if (!capture.empty()) return MixDropped(capture);
     gpu::g_gamma_textures = !app::kGame.no_gamma_textures;
-    gpu::g_title_depth = app::kGame.title_depth;
     app::PrepareShaders(game);
 
     app::HoldHandedFrame();

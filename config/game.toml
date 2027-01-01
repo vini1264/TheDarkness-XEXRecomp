@@ -9,10 +9,9 @@ xdk = 5632
 out = "generated/game"
 partitions = 64
 library = "Darkness.dll"  # <exe>.dll, which the executable delay loads
-# built into the executable by xex_shaders, all as in src/common/game_info.cpp
+# built into the executable by xex_shaders, both as in src/common/game_info.cpp
 shader_files = ["System/Xenon/ProgramCache.xpc"]
 gamma_textures = false
-title_depth = true
 
 # extra entry points
 [functions]

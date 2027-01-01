@@ -659,7 +659,6 @@ private:
     bool Pixel() const { return stage_ == ShaderStage::Pixel; }
     bool Dxbc() const { return target_ == ShaderTarget::Dxbc; }
     bool Spirv() const { return target_ == ShaderTarget::Spirv; }
-    bool TitleDepth() const { return opt_.title_depth || g_title_depth; }
     bool Barycentric() const { return Pixel() && opt_.barycentrics && target_ != ShaderTarget::Dxbc; }
     // SPIR-V: one set per stage
     std::string Slot(char kind, uint32_t i) const {
@@ -1673,7 +1672,7 @@ VOut main(uint id : SV_VertexID) {
         // D3D9's sprite coordinates, 0 at the top left
         v.sprite = kCorners[corner] * float2(0.5, -0.5) + 0.5;
     }
-)" + std::string(TitleDepth() ? "" : "    // depth stored reversed\n    pos.z = pos.w - pos.z;\n") +
+)" + std::string(opt_.title_depth ? "" : "    // depth stored reversed\n    pos.z = pos.w - pos.z;\n") +
          R"(    v.pos = pos;
 )";
     for (uint32_t k = 0; k < kInterpolators; k++) {
@@ -1700,7 +1699,7 @@ std::string Translator::Entry() const {
         for (uint32_t k = 0; k < 16; k++) s += F("    nointerpolation float4 v%u : TEXCOORD%u;\n", k, k);
         s += "    float3 bary : SV_Barycentrics;\n";
     } else {
-        s += "    centroid float4 v[16] : TEXCOORD0;\n";
+        s += "    float4 v[16] : TEXCOORD0;\n";
     }
     s += "    float2 sprite : TEXCOORD16;\n";
     if (opt_.motion) s += "    float4 cur : TEXCOORD17;\n    float4 prev : TEXCOORD18;\n";
@@ -1720,18 +1719,11 @@ struct POut {
 POut main(PIn i) {
 )";
     if (Barycentric()) {
-        // MSAA: the centre may be outside the triangle
-        s += R"(    float3 at = i.bary;
-    if (any(at < 0)) {
-        at = max(at, 0);
-        at /= at.x + at.y + at.z;
-    }
-)";
         for (uint32_t k = 0; k < 16; k++) {
             s += F("    {\n        float4 v = GetAttributeAtVertex(i.v%u, 0);\n", k);
             s += F("        float4 d1 = GetAttributeAtVertex(i.v%u, 1) - v;\n", k);
             s += F("        float4 d2 = GetAttributeAtVertex(i.v%u, 2) - v;\n", k);
-            s += F("        r[%u] = g_in[%u] = v + at.y * d1 + at.z * d2;\n", k, k);
+            s += F("        r[%u] = g_in[%u] = v + i.bary.y * d1 + i.bary.z * d2;\n", k, k);
             s += F("        g_dx[%u] = ddx_fine(i.bary.y) * d1 + ddx_fine(i.bary.z) * d2;\n", k);
             s += F("        g_dy[%u] = ddy_fine(i.bary.y) * d1 + ddy_fine(i.bary.z) * d2;\n    }\n", k);
         }
@@ -1772,7 +1764,7 @@ POut main(PIn i) {
         s += F("    if (g_float10 >> %u & 1) o.c%u = float4(clamp(o.c%u.rgb, 0, 31.875), saturate(o.c%u.a));\n", i, i,
                i, i);
     }
-    if (info_.writes_depth) s += TitleDepth() ? "    o.depth = oDepth;\n" : "    o.depth = 1 - oDepth;\n";
+    if (info_.writes_depth) s += opt_.title_depth ? "    o.depth = oDepth;\n" : "    o.depth = 1 - oDepth;\n";
     if (!info_.exports && !info_.writes_depth) s += "    o.c0 = 0;\n";
     if (opt_.motion) s += kMotionPixel;
     s += "    return o;\n}\n";

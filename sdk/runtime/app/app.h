@@ -201,7 +201,6 @@ struct GameInfo {
     bool (*frame_colour)(float m[9]);
     // title draws half a pixel up and left, as D3D9 on PC
     bool half_pixel_offset;
-    bool title_depth;  // the title keeps far at 0 itself: its depth is held as it is
     bool no_gamma_textures;  // the title samples none, so its shaders skip the check at each fetch
     // refresh rate cap follows the title's present interval
     bool title_frame_rate;
