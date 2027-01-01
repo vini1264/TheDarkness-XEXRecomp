@@ -233,7 +233,7 @@ bool CutVolume(const State& s, const DrawArgs& a, uint64_t frame, VolumeCut& out
     uint32_t vte = s.Reg(kPaClVteCntl);
     float scale = Bits(vte, 4, 1) ? s.RegF(kPaClVportXScale + 4) : 1;
     float offset = Bits(vte, 5, 1) ? s.RegF(kPaClVportXScale + 5) : 0;
-    // host depth is 1 less the console's, and has to grow with w
+    // 1 less the console's depth, and has to grow with w
     float at = 1 - offset - scale * space.z_by_w;
     float over_w = -scale * space.z_at;
     if (!(over_w < 0)) return false;
@@ -285,6 +285,9 @@ bool CutVolume(const State& s, const DrawArgs& a, uint64_t frame, VolumeCut& out
         part.far_z = (std::max)(part.far_z, p.far_z);
         first += v.pieces[p.piece].count;
         out.order.push_back(p.piece);
+    }
+    if (g_title_depth) {
+        for (VolumePart& p : out.parts) p = {p.first, p.count, 1 - p.far_z, 1 - p.near_z};
     }
     whole.first = first;
     if (whole.count) out.parts.push_back(whole);

@@ -285,7 +285,7 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
     c.ndc_scale[2] = zs;
     c.ndc_offset[0] = xo * 2 / w - 1;
     c.ndc_offset[1] = 1 - yo * 2 / h;
-    c.ndc_offset[2] = zo;
+    c.ndc_offset[2] = zo + DepthOffset(s);
     c.point_ndc[0] = 2 / w;
     c.point_ndc[1] = 2 / h;
     uint32_t cc = s.Reg(kRbColorControl);

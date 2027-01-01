@@ -92,6 +92,12 @@ struct StreamFetch {
     VertexFetchConstant fetch;
 };
 
+// a host's constant bias scales with a float depth, the console's does not
+inline float DepthOffset(const State& s) {
+    bool biased = s.Reg(kPaSuScModeCntl) >> 11 & 3;
+    return g_title_depth && biased ? s.RegF(kPaSuPolyOffsetFrontScale + 1) : 0;
+}
+
 struct DrawArgs {
     uint32_t prim = kPrimTriangleList;
     uint32_t count = 0;
