@@ -444,7 +444,7 @@ struct PipelineKey {
 };
 
 // cache/pipelines.bin: header, then record + driver's blob per pipeline
-constexpr uint32_t kPipelineCacheMagic = 0x39505358;
+constexpr uint32_t kPipelineCacheMagic = 0x3A505358;
 struct PipelineRecord {
     uint64_t key = 0;  // PipelineKey's hash
     uint32_t blob_size = 0;

@@ -498,26 +498,35 @@ static float4 o_pos;
 static float4 o_pts;
 static float4 o[16];
 
-uint Swap(uint v, uint endian) {
-    if (endian == 1) return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
-    if (endian == 2) return (v << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | (v >> 24);
-    if (endian == 3) return (v << 16) | (v >> 16);
-    return v;
+// down to VertexFetch without branches: Intel Arc misreads vertices with them
+uint4 Swap(uint4 v, uint endian) {
+    uint4 halves = (v << 16) | (v >> 16);
+    uint4 bytes = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+    uint4 both = (bytes << 16) | (bytes >> 16);
+    return select((bool4)(endian == 1), bytes,
+                  select((bool4)(endian == 2), both, select((bool4)(endian == 3), halves, v)));
 }
 
 // bits of v from at, flags bit 0 signed, bit 1 integer (else normalized)
-float Comp(uint v, uint at, uint bits, uint flags) {
-    uint u = (v >> at) & ((1u << bits) - 1);
-    if (flags & 1) {
-        int s = int(u << (32 - bits)) >> (32 - bits);
-        return (flags & 2) ? float(s) : max(float(s) / float((1u << (bits - 1)) - 1), -1.0);
-    }
-    return (flags & 2) ? float(u) : float(u) / float((1u << bits) - 1);
+float4 Comp(uint4 v, uint4 at, uint4 bits, uint flags) {
+    bool4 whole = (flags & 2) != 0;
+    bool4 is_signed = (flags & 1) != 0;
+    uint4 u = (v >> at) & ((1u << bits) - 1);
+    float4 n = select(is_signed, float4(int4(u << (32 - bits)) >> int4(32 - bits)), float4(u));
+    float4 top = float4((1u << select(is_signed, bits - 1, bits)) - 1);
+    // a divide alone may miss 1
+    return select(whole, n, select(n == top, (float4)1, max(n / top, -1.0)));
 }
 
-float Comp32(uint v, uint flags) {
-    if (flags & 1) return (flags & 2) ? float(int(v)) : max(float(int(v)) / 2147483647.0, -1.0);
-    return (flags & 2) ? float(v) : float(v) / 4294967295.0;
+float4 Comp32(uint4 v, uint flags) {
+    float4 s = float4(int4(v));
+    bool4 whole = (flags & 2) != 0;
+    return select((bool4)((flags & 1) != 0), select(whole, s, max(s / 2147483647.0, -1.0)),
+                  select(whole, float4(v), float4(v) / 4294967295.0));
+}
+
+float Pick(float4 v, uint s) {
+    return select(s == 0, v.x, select(s == 1, v.y, select(s == 2, v.z, select(s == 3, v.w, select(s == 5, 1.0, 0.0)))));
 }
 
 )";
@@ -527,16 +536,11 @@ const char* kKnownMultiply = R"(float xmul(float a, float b) { return select(b =
 float4 xmul(float4 a, float4 b) { return select(b == 0, (float4)0, a) * select(a == 0, (float4)0, b); }
 )";
 
-const char* kAnyLayout = R"(float Pick(float4 v, uint s) { return s < 4 ? v[s] : (s == 5 ? 1.0 : 0.0); }
-
-float4 VertexFetch(uint k, float index) {
+const char* kAnyLayout = R"(float4 VertexFetch(uint k, float index) {
     uint4 d = g_vfetch[k];
 )";
 
-// its indices must stay inside v
-const char* kKnownLayout = R"(float Pick(float4 v, uint s) { return s < 4 ? v[s & 3] : (s == 5 ? 1.0 : 0.0); }
-
-float4 VertexFetch(uint k, float index, uint format, uint swizzle) {
+const char* kKnownLayout = R"(float4 VertexFetch(uint k, float index, uint format, uint swizzle) {
     uint4 d = uint4(g_vfetch[k].xy, format, swizzle);
 )";
 
@@ -544,35 +548,33 @@ const char* kVertexFetchBody = R"(    uint at = d.x + uint(max(int(round(index))
     uint fmt = d.z & 63;
     uint fl = (d.z >> 6) & 3;
     uint endian = (d.z >> 8) & 3;
-    uint4 w = g_vertices.Load4(at);
-    w = uint4(Swap(w.x, endian), Swap(w.y, endian), Swap(w.z, endian), Swap(w.w, endian));
-    float4 v = float4(0, 0, 0, 1);
-    bool fixed_point = true;
-    switch (fmt) {
-        case 6:
-            v = float4(Comp(w.x, 0, 8, fl), Comp(w.x, 8, 8, fl), Comp(w.x, 16, 8, fl), Comp(w.x, 24, 8, fl));
-            break;
-        case 7:
-            v = float4(Comp(w.x, 0, 10, fl), Comp(w.x, 10, 10, fl), Comp(w.x, 20, 10, fl), Comp(w.x, 30, 2, fl));
-            break;
-        case 16: v.xyz = float3(Comp(w.x, 0, 11, fl), Comp(w.x, 11, 11, fl), Comp(w.x, 22, 10, fl)); break;
-        case 17: v.xyz = float3(Comp(w.x, 0, 10, fl), Comp(w.x, 10, 11, fl), Comp(w.x, 21, 11, fl)); break;
-        case 25: v.xy = float2(Comp(w.x, 0, 16, fl), Comp(w.x, 16, 16, fl)); break;
-        case 26:
-            v = float4(Comp(w.x, 0, 16, fl), Comp(w.x, 16, 16, fl), Comp(w.y, 0, 16, fl), Comp(w.y, 16, 16, fl));
-            break;
-        case 31: v.xy = f16tof32(uint2(w.x, w.x >> 16)); fixed_point = false; break;
-        case 32: v = f16tof32(uint4(w.x, w.x >> 16, w.y, w.y >> 16)); fixed_point = false; break;
-        case 33: v.x = Comp32(w.x, fl); break;
-        case 34: v.xy = float2(Comp32(w.x, fl), Comp32(w.y, fl)); break;
-        case 35: v = float4(Comp32(w.x, fl), Comp32(w.y, fl), Comp32(w.z, fl), Comp32(w.w, fl)); break;
-        case 36: v.x = asfloat(w.x); fixed_point = false; break;
-        case 37: v.xy = asfloat(w.xy); fixed_point = false; break;
-        case 38: v = asfloat(w); fixed_point = false; break;
-        case 57: v.xyz = asfloat(w.xyz); fixed_point = false; break;
-    }
+    uint4 w = Swap(g_vertices.Load4(at), endian);
+    bool half_float = fmt == 31 | fmt == 32;
+    bool full_float = fmt == 36 | fmt == 37 | fmt == 38 | fmt == 57;
+    bool full = fmt == 33 | fmt == 34 | fmt == 35;
+    // packed: 6 is 8888, 7 2101010, 16 101111, 17 111110, 25 and 26 16s
+    uint4 from = uint4(0, 8, 16, 24);
+    uint4 bits = 8;
+    from = select((bool4)(fmt == 7), uint4(0, 10, 20, 30), from);
+    bits = select((bool4)(fmt == 7), uint4(10, 10, 10, 2), bits);
+    from = select((bool4)(fmt == 16), uint4(0, 11, 22, 0), from);
+    bits = select((bool4)(fmt == 16), uint4(11, 11, 10, 8), bits);
+    from = select((bool4)(fmt == 17), uint4(0, 10, 21, 0), from);
+    bits = select((bool4)(fmt == 17), uint4(10, 11, 11, 8), bits);
+    from = select((bool4)(fmt == 25 | fmt == 26), uint4(0, 16, 0, 16), from);
+    bits = select((bool4)(fmt == 25 | fmt == 26), (uint4)16, bits);
+    float4 v = Comp(select((bool4)(fmt == 26), w.xxyy, w.xxxx), from, bits, fl);
+    v = select((bool4)full, Comp32(w, fl), v);
+    v = select((bool4)half_float, f16tof32(uint4(w.x, w.x >> 16, w.y, w.y >> 16)), v);
+    v = select((bool4)full_float, asfloat(w), v);
+    // the components the format has
+    bool four = fmt == 6 | fmt == 7 | fmt == 26 | fmt == 32 | fmt == 35 | fmt == 38;
+    bool three = four | fmt == 16 | fmt == 17 | fmt == 57;
+    bool two = three | fmt == 25 | fmt == 31 | fmt == 34 | fmt == 37;
+    bool one = two | fmt == 33 | fmt == 36;
+    v = select(bool4(one, two, three, four), v, float4(0, 0, 0, 1));
     int exp_adjust = int(d.z << 16) >> 26;
-    if (fixed_point && exp_adjust != 0) v *= exp2(float(exp_adjust));
+    v *= select(!half_float & !full_float & (exp_adjust != 0), exp2(float(exp_adjust)), 1.0);
     return float4(Pick(v, d.w & 7), Pick(v, (d.w >> 3) & 7), Pick(v, (d.w >> 6) & 7), Pick(v, (d.w >> 9) & 7));
 }
 
