@@ -193,7 +193,9 @@ PPC_FUNC(sub_8236D930) {
     bool framed = util && aspect::BoxedFrame(x0, y0, x1, y1, w, h);
     float sx = scale ? aspect::LoadFloat(scale) : 0, sy = scale ? aspect::LoadFloat(scale + 4) : 0;
     bool boxed = framed && scale && aspect::ScaleToBox(scale, w, h, x0, y0, x1, y1);
+    key_glyphs::g_legend = true;
     __imp__sub_8236D930(ctx, base);
+    key_glyphs::g_legend = false;
     if (boxed) {
         aspect::StoreFloat(scale, sx);
         aspect::StoreFloat(scale + 4, sy);

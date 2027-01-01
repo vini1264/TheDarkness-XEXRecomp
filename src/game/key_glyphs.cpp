@@ -26,12 +26,14 @@ uint32_t button_icons = 0;
 namespace key_glyphs {
 
 thread_local bool g_binding = false;
+thread_local bool g_legend = false;
 
 namespace {
 
 constexpr uint32_t kSlots = 0x200;  // incl. extended
 constexpr uint32_t kSlotSize = 16;
 constexpr uint32_t kBlocks = 3;
+constexpr uint32_t kScaleX = 0x150, kTextScale = 0x158;  // in the painter
 enum Align : uint8_t { kLabelAfter, kGrowRight, kGrowLeft };
 
 std::atomic<bool> g_kbm{true};  // last input was keyboard or mouse
@@ -52,6 +54,7 @@ struct Shift {
     uint64_t until;  // GetTickCount64
     uint32_t clip;
     float x0, y0, y1, by;
+    float scale;  // the legend's icons have another than its texts, else 0
 };
 std::vector<Shift> g_shifts;
 std::vector<Painter> g_painters;
@@ -262,13 +265,23 @@ uint16_t ScanOf(const std::string& name) {
     return it == g_scans.end() ? 0 : it->second;
 }
 
-// menu legends: A = Enter, B = Esc
+// X and Y have no key in the original: Ready, Refresh, Kick Player...
+struct LegendKey {
+    const char* icon;
+    uint16_t key, button;
+    std::atomic<uint64_t> seen{0};  // GetTickCount64
+};
+LegendKey g_legend_keys[] = {{"GUI_Button_X", 0x13, 0xA2}, {"GUI_Button_Y", 0x21, 0xA3}};
+
+// menu legends: A = Enter, B = Esc, X = R, Y = F
 uint16_t MenuKey(const char* name) {
     if (!std::strcmp(name, "GUI_Button_A")) {
         uint16_t key = ScanOf("GUI_OK2");
         return IsKey(key) ? key : 0x1C;
     }
     if (!std::strcmp(name, "GUI_Button_B") || !std::strcmp(name, "GUI_Button_B_32")) return 0x01;
+    for (const LegendKey& k : g_legend_keys)
+        if (g_legend && !std::strcmp(name, k.icon)) return k.key;
     return 0;
 }
 
@@ -354,18 +367,24 @@ void DrawKey(PPCContext& ctx, uint8_t* base, uint32_t painter, uint32_t clip, ui
     // approximate width: capitals/digits 0.8 of the height, brackets 0.4
     double th = h * 0.55, tw = th * (0.8 * double(name.size()) + 0.8);
     double x = align == kGrowLeft ? x1 - tw - th * 0.3 : x0;
-    double gap = th * 0.9;
+    double gap = th * (g_legend ? 0.4 : 0.9);
     int pair = caller == SYM_KeyPair_FirstReturn ? 0 : caller == SYM_KeyPair_SecondReturn ? 1 : -1;
     if (pair >= 0) {
         g_pair.wider[pair] = float((std::max)(0.0, tw + th * 0.3 - w));
         g_pair.until = GetTickCount64() + 200;
         x = x0 + PairShift() - (pair == 0 ? g_pair.wider[0] : 0);
     } else if (align == kLabelAfter && tw + gap > w) {
-        Shift shift{GetTickCount64() + 200, clip, x0, y0, y1, float(tw + gap - w)};
+        Shift shift{GetTickCount64() + 200, clip, x0, y0, y1, float(tw + gap - w), g_legend ? F32(painter + kScaleX) : 0};
         bool found = false;
         for (Shift& old : g_shifts)
             if (old.clip == clip && std::abs(old.x0 - x0) < 1 && std::abs(old.y0 - y0) < 1) old = shift, found = true;
         if (!found && g_shifts.size() < 16) g_shifts.push_back(shift);
+    }
+    // left by the legend's previous text
+    const uint32_t text_w = kernel::R32(painter + kTextScale), text_h = kernel::R32(painter + kTextScale + 4);
+    if (g_legend) {
+        kernel::W32(painter + kTextScale, 0x3F800000);  // 1.0
+        kernel::W32(painter + kTextScale + 4, 0x3F800000);
     }
     uint32_t sp = uint32_t(g.ctx.r[1]);
     for (int i = 0; i < 12; i++) kernel::W32(sp + 0x54 + 4 * i, like.stack[i]);
@@ -385,6 +404,8 @@ void DrawKey(PPCContext& ctx, uint8_t* base, uint32_t painter, uint32_t clip, ui
     g_drawing = true;
     g.Call(SYM_Text_Draw);
     g_drawing = false;
+    kernel::W32(painter + kTextScale, text_w);
+    kernel::W32(painter + kTextScale + 4, text_h);
 }
 
 // both used at once: the one shown stays until left alone
@@ -402,6 +423,13 @@ void Note(bool keyboard) {
 bool Keyboard() { return g_kbm; }
 
 void NoteKeyboard() { Note(true); }
+
+uint16_t LegendButton(uint16_t key) {
+    constexpr uint64_t kShown = 250;  // ms, drawn every frame
+    for (const LegendKey& k : g_legend_keys)
+        if (k.key == key) return GetTickCount64() - k.seen < kShown ? k.button : 0;
+    return 0;
+}
 
 void NotePad(const input::Pad& pad) {
     if (!pad.connected) return;
@@ -467,6 +495,9 @@ PPC_EXTERN_FUNC(__imp__sub_8277CBD0);
 PPC_FUNC(sub_8277CBD0) {
     uint8_t align = key_glyphs::kLabelAfter;
     uint16_t key = key_glyphs::SlotKey(uint32_t(ctx.r[4]), &align);
+    if (key_glyphs::g_legend && ctx.r[4])
+        for (auto& k : key_glyphs::g_legend_keys)
+            if (!std::strcmp(reinterpret_cast<const char*>(base + uint32_t(ctx.r[4])), k.icon)) k.seen = GetTickCount64();
     if (key)
         ctx.r[4] = SYM_Str_ButtonA;  // for its size
     else if (key_glyphs::ShowsKeys() && ctx.r[4] && uint32_t(ctx.lr) != SYM_Legend_PreloadReturn)  // not during preload
@@ -574,9 +605,11 @@ static void NoteText(PPCContext& ctx) {
                 continue;
             }
             float h = shift.y1 - shift.y0;
-            if (uint32_t(ctx.r[4]) == shift.clip && x > shift.x0 && x <= shift.x0 + 5 * h && y >= shift.y0 - h &&
-                y <= shift.y1) {
-                ctx.f[1] = x + shift.by;
+            // from the text's units to the icon's
+            float unit = shift.scale > 0 ? key_glyphs::F32(uint32_t(ctx.r[3]) + key_glyphs::kScaleX) / shift.scale : 1;
+            if (unit > 0 && uint32_t(ctx.r[4]) == shift.clip && x * unit > shift.x0 && x * unit <= shift.x0 + 5 * h &&
+                y >= shift.y0 - h && y <= shift.y1) {
+                ctx.f[1] = x + shift.by / unit;
                 break;
             }
             i++;

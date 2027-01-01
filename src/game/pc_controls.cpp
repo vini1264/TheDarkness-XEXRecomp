@@ -408,22 +408,28 @@ PPC_FUNC(sub_82795078) {
     ctx = saved;
 }
 
-// Space is Enter in the menus, changed before the game notes which player pressed OK
+// Menus: Space is Enter, R and F the legend's X and Y; changed before the game notes who pressed OK
 PPC_EXTERN_FUNC(__imp__sub_820F9218);
 PPC_FUNC(sub_820F9218) {
     constexpr uint32_t kKey = 0x1FF, kReleased = 0x8000, kCharacter = 0x18, kSpace = 0x39, kEnter = 0x1C;
-    static bool sent = false;  // released as Enter too
+    static uint32_t held[0x40] = {};  // what it was pressed as, released as that too
     uint32_t event = uint32_t(ctx.r[4]);
     uint32_t key = kernel::R32(event + 4), character = kernel::R32(event + kCharacter);
     uint32_t window = g_front_end ? kernel::R32(g_front_end + kMenuWindow) : 0;
     bool down = !(key & kReleased);
-    if ((key & kKey) != kSpace || !(down ? window && !TakesKeys(window) : sent)) {
+    uint32_t scan = key & kKey, as = 0;
+    if (scan < std::size(held)) {
+        as = held[scan];
+        if (down && !as && window && !TakesKeys(window))
+            as = scan == kSpace ? kEnter : key_glyphs::LegendButton(uint16_t(scan));
+        held[scan] = down ? as : 0;
+    }
+    if (!as) {
         __imp__sub_820F9218(ctx, base);
         return;
     }
-    sent = down;
-    kernel::W32(event + 4, (key & ~kKey) | kEnter);
-    kernel::W32(event + kCharacter, (down ? 0xD0000 : 0) | (character & 0xFFFF));  // the player in the low half
+    kernel::W32(event + 4, (key & ~kKey) | as);
+    kernel::W32(event + kCharacter, (down && as == kEnter ? 0xD0000 : 0) | (character & 0xFFFF));  // the player in the low half
     __imp__sub_820F9218(ctx, base);
     kernel::W32(event + 4, key);
     kernel::W32(event + kCharacter, character);

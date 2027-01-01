@@ -113,6 +113,8 @@ void NoteKeyboard();
 void NotePad(const input::Pad& pad);
 bool TakeTextsStale();
 extern thread_local bool g_binding;  // the game is writing a binding's texts
+extern thread_local bool g_legend;   // the game is drawing a menu's legend
+uint16_t LegendButton(uint16_t key);  // the X or Y it presses while shown, or 0
 void Start();
 void BindingRead(PPCContext& ctx, uint8_t* base, const std::string& name, uint32_t table, uint16_t key);
 
