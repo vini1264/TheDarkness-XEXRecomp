@@ -371,8 +371,9 @@ void ControlsPage() {
     uint32_t inc = sensitivity < 200 ? 5 : sensitivity < 500 ? 10 : 25;
     bool changed = Range("MOUSE SENSITIVITY", sensitivity, 10, 1000, inc, text,
                          "1.00 turns 0.022 degrees a count, as most PC shooters");
-    static const char* const kIcons[] = {"AUTO", "XBOX", "PLAYSTATION"};
-    changed |= Pick("BUTTON ICONS", options::button_icons, kIcons, "Auto follows the controller in use");
+    static const char* const kIcons[] = {"AUTO", "XBOX", "PLAYSTATION", "KEYBOARD"};
+    changed |= Pick("BUTTON ICONS", options::button_icons, kIcons,
+                    "Auto follows the device in use, the others stay as picked");
     if (changed) app::Save();
 
     panel::Section("KEYBOARD AND MOUSE");

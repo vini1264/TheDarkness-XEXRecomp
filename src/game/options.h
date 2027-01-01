@@ -14,7 +14,7 @@ extern bool fps_counter;
 extern bool skip_intro;
 extern uint32_t mouse_sensitivity;  // hundredths of 0.022 degrees per count
 extern uint32_t aspect_ratio;  // 0 auto, 1 16:9, 2 16:10, 3 21:9
-extern uint32_t button_icons;  // 0 auto, 1 Xbox, 2 PlayStation
+extern uint32_t button_icons;  // 0 auto, 1 Xbox, 2 PlayStation, 3 keyboard
 extern uint32_t subtitle_size;  // percent, 50 to 200
 extern bool subtitle_center;
 extern bool fast_walking;

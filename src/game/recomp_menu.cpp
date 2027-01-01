@@ -75,7 +75,7 @@ constexpr uint32_t kSens[] = {10, 25, 50, 75, 100, 125, 150, 200, 250, 300, 400,
 constexpr uint32_t kSubtitleSizes[] = {50, 75, 100, 125, 150, 175, 200};
 constexpr const char* kModeNames[] = {"Fullscreen", "Borderless", "Windowed"};
 constexpr const char* kAspectNames[] = {"Auto", "16:9", "16:10", "21:9"};
-constexpr const char* kIconNames[] = {"Auto", "Xbox", "PlayStation"};
+constexpr const char* kIconNames[] = {"Auto", "Xbox", "PlayStation", "Keyboard"};
 constexpr const char* kColorBlindNames[] = {"Off", "Protanopia", "Deuteranopia", "Tritanopia"};
 constexpr const char* kRendererNames[] = {"Direct3D 11", "Direct3D 12", "Vulkan"};
 constexpr const char* kOutputNames[] = {"Automatic", "Stereo", "Surround", "Mono"};
@@ -187,7 +187,7 @@ const Item kGame[] = {
      }},
     {"FASTWALK", "Fast walking", 2, [] { return int(options::fast_walking); },
      [](int i) { options::fast_walking = i != 0; }, nullptr},
-    {"BUTTONICONS", "Button icons", 3, [] { return int(std::min<uint32_t>(options::button_icons, 2)); },
+    {"BUTTONICONS", "Button icons", 4, [] { return int(std::min<uint32_t>(options::button_icons, 3)); },
      [](int i) { options::button_icons = uint32_t(i); }, [](int i) -> std::string { return kIconNames[i]; }},
     {"SKIPINTRO", "Skip intro", 2, [] { return int(options::skip_intro); },
      [](int i) { options::skip_intro = i != 0; }, nullptr},

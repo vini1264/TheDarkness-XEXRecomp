@@ -34,10 +34,9 @@ constexpr uint32_t kSlotSize = 16;
 constexpr uint32_t kBlocks = 3;
 enum Align : uint8_t { kLabelAfter, kGrowRight, kGrowLeft };
 
-std::atomic<bool> g_kbm{true};
-std::atomic<bool> g_texts_stale{false};
+std::atomic<bool> g_kbm{true};  // last input was keyboard or mouse
 std::atomic<bool> g_ps_pad{false};    // last controller used
-std::atomic<bool> g_ps_texts{false};  // style the texts were written in
+std::atomic<int> g_texts_style{1};    // Style() the texts were written in
 std::atomic<bool> g_ps_layout{false};  // style the controller screen was built in
 uint32_t g_block = 0;
 
@@ -96,7 +95,9 @@ bool g_drawing = false;
 std::unordered_map<std::string, uint16_t> g_scans;
 
 bool IsKey(uint16_t key) { return key && (key < 0x80 || (key >= 0xC0 && key < 0x200 && key != 0xFA && key != 0xFB)); }
-bool PlayStation() { return options::button_icons == 2 || (options::button_icons == 0 && g_ps_pad); }
+bool PlayStation() { return options::button_icons == 2 || (options::button_icons != 1 && g_ps_pad); }
+bool ShowsKeys() { return options::button_icons == 3 || (options::button_icons == 0 && g_kbm); }
+int Style() { return int(ShowsKeys()) | int(PlayStation()) << 1; }
 
 // the PS3 version's icons, left in the 360's GUI.xtc
 constexpr std::pair<const char*, const char*> kIcons[] = {
@@ -393,7 +394,7 @@ void Note(bool keyboard) {
     uint64_t now = GetTickCount64();
     used[keyboard] = now;
     if (g_kbm == keyboard || now - used[!keyboard] < kIdle) return;
-    if (g_kbm.exchange(keyboard) != keyboard) g_texts_stale = true;
+    g_kbm = keyboard;
 }
 
 }  // namespace
@@ -412,8 +413,8 @@ void NotePad(const input::Pad& pad) {
 }
 
 bool TakeTextsStale() {
-    bool ps = PlayStation(), restyled = g_ps_texts.exchange(ps) != ps;
-    return g_texts_stale.exchange(false) || restyled;
+    int style = Style();
+    return g_texts_style.exchange(style) != style;
 }
 
 void Start() { g_kbm = input::KeyboardPort() >= 0 && !input::AnyConnected(); }
@@ -422,7 +423,7 @@ void Start() { g_kbm = input::KeyboardPort() >= 0 && !input::AnyConnected(); }
 void BindingRead(PPCContext& ctx, uint8_t* base, const std::string& name, uint32_t table, uint16_t key) {
     g_scans[name] = key;
     if (!table) return;
-    if (g_kbm) {
+    if (ShowsKeys()) {
         uint16_t own = ScanOf(KeyboardTwin(name));
         if (IsKey(own)) WriteTexts(ctx, base, table, name, own);
     } else if (uint16_t button = WheelButton(name)) {
@@ -442,7 +443,7 @@ PPC_FUNC(sub_82311100) {
     uint32_t out = uint32_t(ctx.r[4]);
     __imp__sub_82311100(ctx, base);
     const char* action = reinterpret_cast<const char*>(base + out + 4);
-    if (!key_glyphs::g_kbm) {
+    if (!key_glyphs::ShowsKeys()) {
         uint16_t button = std::strncmp(action, "ACTION_", 7) ? 0 : key_glyphs::WheelButton(action + 7);
         if (ctx.r[3] || !button) return;
         ctx.r[3] = button - 0x80;
@@ -468,7 +469,7 @@ PPC_FUNC(sub_8277CBD0) {
     uint16_t key = key_glyphs::SlotKey(uint32_t(ctx.r[4]), &align);
     if (key)
         ctx.r[4] = SYM_Str_ButtonA;  // for its size
-    else if (key_glyphs::g_kbm && ctx.r[4] && uint32_t(ctx.lr) != SYM_Legend_PreloadReturn)  // not during preload
+    else if (key_glyphs::ShowsKeys() && ctx.r[4] && uint32_t(ctx.lr) != SYM_Legend_PreloadReturn)  // not during preload
         key = key_glyphs::MenuKey(reinterpret_cast<const char*>(base + uint32_t(ctx.r[4])));
     // HUD's B (skip conversation) is reload in play, not Esc
     if (key == 0x01 && uint32_t(ctx.lr) == SYM_Wheel_EscReturn) {
@@ -601,7 +602,7 @@ PPC_FUNC(sub_8234C680) {
 // two-key prompt's "or"
 PPC_EXTERN_FUNC(__imp__sub_8234B410);
 PPC_FUNC(sub_8234B410) {
-    if (key_glyphs::g_kbm && uint32_t(ctx.lr) == SYM_KeyPair_OrReturn) ctx.f[1] += key_glyphs::PairShift();
+    if (key_glyphs::ShowsKeys() && uint32_t(ctx.lr) == SYM_KeyPair_OrReturn) ctx.f[1] += key_glyphs::PairShift();
     __imp__sub_8234B410(ctx, base);
 }
 
