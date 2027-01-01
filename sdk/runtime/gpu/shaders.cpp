@@ -339,7 +339,8 @@ const char* kTitleTexel = R"(float2 TitleTexel(float2 uv, float2 size, bool reso
     bool level = k != 1 && abs(dx.y * size.y) < e && abs(dy.x * size.x) < e;
     // title texels a title pixel
     float2 span = abs(float2(dx.x, dy.y) * size) / (resolved ? 1 : k);
-    bool2 one = abs(span - 1) < (resolved ? 0 : 1e-3);
+    // a radial blur's taps step a little under a texel
+    bool2 one = abs(span - 1) < (resolved ? 0 : copy ? 0.1 : 1e-3);
     bool2 shrinks = abs(span - max(round(span), 2)) < (copy && k < 1 ? 1e-2 : 0);
     // a blur's taps held at the screen's edge vary on one axis only
     bool on = level && (all(one) || copy);
@@ -348,6 +349,25 @@ const char* kTitleTexel = R"(float2 TitleTexel(float2 uv, float2 size, bool reso
     float2 d = (floor(pos * k + 1e-3) + 0.5) / k - pos;
     float2 shift = dx * d.x + dy * d.y;
     return on ? uv + select(one, shift, select(shrinks, shift, (float2)0)) : uv;
+}
+)";
+// a halved scene copy: the mean of the console's 2x2 texels
+const char* kShrunkTexel = R"(float4 ShrunkTexel(Texture2D<float4> t, SamplerState s, float2 uv, float2 size, float2 dx, float2 dy) {
+    float2 span = abs(float2(dx.x, dy.y)) * size;
+    [branch] if (min(span.x, span.y) < 1.99) return t.SampleGrad(s, uv, dx, dy);
+    float side = 2 / g_vpos_scale;
+    int n = (int)ceil(side / 2 - 1e-3);
+    float step = side / n;
+    float4 c = 0;
+    [loop] for (int i = 0; i < n * n; i++) {
+        float2 from = uv * size - side / 2 + step * float2(i % n, i / n);
+        float2 first = floor(from + 0.01);
+        // texels covered in the second of two
+        float2 part = from + step - first - 1;
+        float2 at = select(part < 1.01, first + 0.5 + max(part, 0) / step, from + step / 2);
+        c += t.SampleLevel(s, at / size, 0);
+    }
+    return c / (n * n);
 }
 )";
 // the console's gamma: four straight pieces, 10 bits out
@@ -714,6 +734,7 @@ private:
     bool hooked_ = false;
     bool exports_memory_ = false;
     bool resolve_fetches_ = false;
+    bool one_fetch_ = false;        // as the glow's halving passes
     uint32_t full_stride_ = 0;      // vertex: the last full fetch's stride, which mini fetches share
     bool full_rounded_ = false;     // and its index rounding
     std::vector<Flow> flows_;
@@ -1205,6 +1226,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
                 std::string point = F("PointTexel(uv, size, 2 * h + 1, q, g_depth_ps >> %u & 1)", t);
                 Line(F("uv = (g_point_ps >> %u & 1) ? %s : uv - (h - q) / size;", t, point.c_str()));
             }
+            if (one_fetch_) Line("float2 dx = ddx_fine(uv), dy = ddy_fine(uv);");
             Line(F("uv = TitleTexel(uv, size, g_resolved_ps >> %u & 1, g_copies_ps >> %u & 1);", t, t));
         } else {
             if (f.Unnormalized() && !cube) Line("uv /= size;");
@@ -1247,6 +1269,11 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             Line("float4 ft;");
             Line(F("[branch] if (g_wide_ps >> %u & 1) ft = WideTap(t%u, %s, uv, size, g_blur_ps >> %u & 1);", t, t,
                    smp.c_str(), t));
+            Line("else ft = " + fetch + ";");
+        } else if (one_fetch_ && title_texels && op == kTextureFetch && !f.RegisterGradients() && !f.RegisterLod()) {
+            Line("float4 ft;");
+            Line(F("[branch] if (g_vpos_scale < 1 && (g_resolved_ps & g_copies_ps & ~g_point_ps) >> %u & 1)", t));
+            Line(F("    ft = ShrunkTexel(t%u, %s, uv, size, dx, dy);", t, smp.c_str()));
             Line("else ft = " + fetch + ";");
         } else {
             Line("float4 ft = " + fetch + ";");
@@ -1303,6 +1330,19 @@ void Translator::EmitExec(const Cf& cf) {
     }
     sure_ = true;
     Close();
+}
+
+bool FetchesOnce(const std::vector<Cf>& cfs, const uint32_t* code, size_t dwords) {
+    uint32_t fetches = 0;
+    for (const Cf& cf : cfs) {
+        for (uint32_t k = 0; cf.IsExec() && k < cf.Count(); k++) {
+            size_t at = size_t(cf.Address() + k) * 3;
+            if (at + 3 > dwords || !(cf.Serialize() >> (2 * k) & 1)) continue;
+            Fetch f{code[at], code[at + 1], code[at + 2]};
+            fetches += f.Op() == kTextureFetch;
+        }
+    }
+    return fetches == 1;
 }
 
 // no jumps or calls, loops closed by their own end
@@ -1524,6 +1564,7 @@ void CommitAlu() {
     if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
     if (hooked_) s += Hooks().Helpers();
     if (resolve_fetches_) s += std::string(kPointTexel) + kTitleTexel + (kWideTaps ? kWideTap : "");
+    if (resolve_fetches_ && one_fetch_) s += kShrunkTexel;
     if (!info_.textures.empty() && g_gamma_textures) s += kLinear;
     if (Barycentric()) s += kGradients;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
@@ -1732,6 +1773,7 @@ std::string Translator::Translate() {
     std::vector<Cf> cfs = ParseControlFlow(code_, dwords_);
     bool branches = std::any_of(cfs.begin(), cfs.end(), [](const Cf& cf) { return cf.Branches(); });
     indent_ = 1;
+    one_fetch_ = Pixel() && FetchesOnce(cfs, code_, dwords_);
     if (Structured(cfs)) EmitStraight(cfs);
     else EmitDispatch(cfs);
     if (branches) plain_ = false;
