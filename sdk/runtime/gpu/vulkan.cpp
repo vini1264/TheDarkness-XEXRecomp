@@ -193,9 +193,10 @@ uint32_t TexelBytes(VkFormat f) {
 
 bool BlockFormat(VkFormat f) { return f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK; }
 
-// console compare functions are Vulkan's; depth stored reversed
+// console compare functions are Vulkan's; depth mostly stored reversed
 VkCompareOp Compare(uint32_t f) { return VkCompareOp(f & 7); }
-VkCompareOp ReversedCompare(uint32_t f) {
+VkCompareOp DepthCompare(uint32_t f) {
+    if (g_title_depth) return Compare(f);
     static const uint8_t kSwap[8] = {0, 4, 2, 6, 1, 5, 3, 7};
     return Compare(kSwap[f & 7]);
 }
@@ -679,11 +680,11 @@ float4 resolve(O i) : SV_Target {
 #else
     float4 c = img.Load(int3(at, 0));
 #endif
-    // depth is held reversed
-    c = opts.y != 0 ? 1 - c.xxxx : c;
+    // depth, below 0 held as the title's, above reversed
+    c = opts.y > 0 ? 1 - c.xxxx : opts.y < 0 ? c.xxxx : c;
     // a 20e4 depth texture keeps 20 mantissa bits, below 2^-14 steps of 2^-34; the console's copy cuts the rest
     float denormal = floor(c.x * 17179869184.0) / 17179869184.0;
-    if (opts.y > 1) c = c.x < 0.00006103515625 ? denormal : asfloat(asuint(c.x) & 0xFFFFFFF8u);
+    if (abs(opts.y) > 1) c = c.x < 0.00006103515625 ? denormal : asfloat(asuint(c.x) & 0xFFFFFFF8u);
     c.rgb *= opts.z != 0 ? opts.z : 1;
     c *= opts.w != 0 ? opts.w : 1;
     // integer texels: the raw value in the format's range, times the fetch's exponent adjust
@@ -714,7 +715,7 @@ float4 blit(O i) : SV_Target {
     c.rgb *= opts.w;
     float3 l = saturate(c.rgb);
     if (opts.x > 0) c.rgb = lerp(1.055 * pow(l, 1 / 2.4) - 0.055, l * 12.92, step(l, 0.0031308));
-    return float4(c.rgb, opts.y > 0 ? c.a : 1);
+    return float4(c.rgb, opts.y != 0 ? c.a : 1);
 }
 #endif
 )";
@@ -2782,8 +2783,7 @@ void VulkanBackend::ClearTarget(Target& t, uint32_t flags, const float color[4],
         aspect = ((flags & kClearZ) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
                  ((flags & kClearStencil) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         if (!aspect) return;
-        // depth held reversed
-        value.depthStencil = {1 - z, stencil};
+        value.depthStencil = {HostDepth(z), stencil};
     } else {
         if (!(flags & kClearColors)) return;
         for (uint32_t i = 0; i < 4; i++) value.color.float32[i] = i < 3 ? color[i] / t.range : color[i];
@@ -3631,7 +3631,7 @@ void VulkanBackend::FillKeyStates(const State& s, float scale, StateKey& k) cons
     if (Bits(k.su_mode, 11, 2)) {
         // console slope per 1/16 guest pixel, host per host pixel
         k.poly_offset[0] = s.RegF(kPaSuPolyOffsetFrontScale) / 16 * scale;
-        k.poly_offset[1] = s.RegF(kPaSuPolyOffsetFrontScale + 1);
+        if (!g_title_depth) k.poly_offset[1] = s.RegF(kPaSuPolyOffsetFrontScale + 1);
     }
 }
 
@@ -4084,7 +4084,7 @@ void VulkanBackend::SetDynamicState(const State& s, const StateKey& k, uint32_t 
         vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil[1]);
         vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil[2]);
     }
-    uint32_t depth[4] = {Bits(c, 1, 1), Bits(c, 2, 1), uint32_t(ReversedCompare(Bits(c, 4, 3))), Bits(c, 0, 1)};
+    uint32_t depth[4] = {Bits(c, 1, 1), Bits(c, 2, 1), uint32_t(DepthCompare(Bits(c, 4, 3))), Bits(c, 0, 1)};
     if (Latch(L().binds.depth, depth)) {
         vkCmdSetDepthTestEnable(cmd, depth[0]);
         vkCmdSetDepthWriteEnable(cmd, depth[1]);
@@ -4110,7 +4110,7 @@ void VulkanBackend::SetDynamicState(const State& s, const StateKey& k, uint32_t 
     // 24-bit depth units, negated for reversed depth
     bool biased = Bits(m, 11, 2);
     float constant = biased ? -k.poly_offset[1] * 16777216.0f : 0;
-    float slope = biased ? -k.poly_offset[0] : 0;
+    float slope = !biased ? 0 : g_title_depth ? k.poly_offset[0] : -k.poly_offset[0];
     float bias[3] = {biased ? 1.0f : 0.0f, constant, slope};
     if (Latch(L().binds.bias, bias)) {
         vkCmdSetDepthBiasEnable(cmd, biased);
@@ -4832,6 +4832,7 @@ void VulkanBackend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r
     // 2 cuts depth to the 20e4 of a k_24_8_FLOAT texture
     float depth = src.depth ? 1.0f : 0.0f;
     if (src.depth && xenos::TexFormat(r.dst_format) == xenos::TexFormat::k_24_8_FLOAT) depth = 2;
+    if (g_title_depth) depth = -depth;
     c.opts[1] = depth;
     c.opts[3] = bias;
     c.swizzle[0] = r.swap && !src.depth ? kRedBlueSwizzle : kIdentitySwizzle;
@@ -5427,7 +5428,7 @@ void VulkanBackend::CapSave(Image& src, VkImageView view, uint32_t samples, bool
     c.rect[2] = float(w);
     c.rect[3] = float(h);
     c.opts[0] = float(samples);
-    c.opts[1] = depth ? 1.0f : 0.0f;
+    c.opts[1] = !depth ? 0.0f : g_title_depth ? -1.0f : 1.0f;
     VkViewport vp{0, 0, float(w), float(h), 0, 1};
     RECT sc{0, 0, LONG(w), LONG(h)};
     Transition(src, kReadOnly);

@@ -56,7 +56,7 @@ RecipeState RecipeOf(const State& s, const K& k, const B& b, uint32_t topology, 
     r.su_mode = k.su_mode;
     if (k.su_mode >> 11 & 3) {
         r.poly_offset[0] = s.RegF(kPaSuPolyOffsetFrontScale) / 16;
-        r.poly_offset[1] = k.poly_offset[1];
+        r.poly_offset[1] = s.RegF(kPaSuPolyOffsetFrontScale + 1);
     }
     for (uint32_t i = 0; i < 4; i++) r.colors[i] = b.color[i] ? uint32_t(b.color[i]->fmt) : 0;
     r.depth = b.ds != nullptr;

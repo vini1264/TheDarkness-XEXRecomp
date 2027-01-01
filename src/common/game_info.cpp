@@ -43,6 +43,7 @@ const app::GameInfo app::kGame = {
         {app::kSpanish, "Spanish", "Content_Spa"},
     },
     .frame_aspect = aspect::DisplayAspect,
+    .title_depth = true,
     .no_gamma_textures = true,
     .volume = shadow_volumes::Space,
 };
