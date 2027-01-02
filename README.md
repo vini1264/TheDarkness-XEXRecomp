@@ -15,7 +15,7 @@ The latest version of [TheDarkness-XEXRecomp](https://github.com/vini1264/TheDar
 - Run `Darkness.exe`. The first start compiles the game's code for your PC. It only happens once, and again when a Title Update is added or removed.
 - Settings can be changed in the game (**Options > Recomp Settings**) or in the **F10** overlay menu.
 
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/f06e2775-3303-4b42-b1db-03ca6ce04a5c" />
+<img width="1920" height="1080" alt="Darkness_2027-01-02_01-13-21" src="https://github.com/user-attachments/assets/d9dfa225-7e26-4f9f-9d6a-1bc4921a30a3" />
 
 
 ## Features
@@ -24,6 +24,7 @@ The latest version of [TheDarkness-XEXRecomp](https://github.com/vini1264/TheDar
 - **Any resolution** - Desktop resolution by default, or any mode the monitor supports, in fullscreen, borderless or windowed mode, on the monitor of your choice.
 - **Aspect ratios** - Auto (follows the resolution), 16:9, 16:10 and 21:9. Wider screens see more to the sides (Hor+) and 16:10 keeps the full 16:9 view (Vert+). Menus, HUD and fades stay 16:9, centered.
 - **Frame rate limit** - 30, 60, 120, 144, the monitor's refresh rate, a little under it for G-Sync and FreeSync, or unlimited, with VSync on or off.
+- **HDR Output** - Enables HDR10 output on displays with Windows HDR turned on, detected automatically. Highlights extend up to the display's peak brightness.
 - **Color blind mode** - Adjusts the colors for protanopia, deuteranopia or tritanopia (off by default).
 - **FPS counter** - Drawn in the top left corner with the game's own font.
 
